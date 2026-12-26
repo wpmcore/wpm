@@ -1,0 +1,585 @@
+//! Installing, updating and removing.
+//!
+//! First a plan is made, which changes nothing: what would be fetched, where it would go and what
+//! would be run. The user sees it and agrees. Then the plan is carried out, and the new version is
+//! downloaded, checked and unpacked in full before the old one is touched.
+use crate::manifest::{self, Manifest, Repo};
+use crate::paths::{self, Env};
+use crate::source::{Asset, Source};
+use crate::state::{Installed, Package};
+use anyhow::{bail, Context, Result};
+use sha2::{Digest, Sha256};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+pub struct Ctx<'a> {
+    pub source: &'a dyn Source,
+    /// wpm's own folder.
+    pub home: PathBuf,
+    pub env: Env<'a>,
+    /// The build of this Windows; `None` where that cannot be told, and then packages are not held to theirs.
+    pub build: Option<u32>,
+    /// Whether the commands of packages are run.
+    pub run: bool,
+    /// Tells the user what is going on.
+    pub say: &'a dyn Fn(&str),
+}
+
+/// One package that is going to be installed or updated.
+#[derive(Debug, Clone)]
+pub struct Plan {
+    pub repo: Repo,
+    pub tag: String,
+    pub manifest: Manifest,
+    pub asset: Asset,
+    pub path: PathBuf,
+    pub config: Vec<PathBuf>,
+    /// The names of the commands it gets.
+    pub shims: Vec<String>,
+    /// The version that is installed now.
+    pub from: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct Resolved {
+    /// In the order to carry them out: what is needed comes before what needs it.
+    pub plans: Vec<Plan>,
+    /// Asked for, but there already in that version.
+    pub current: Vec<String>,
+}
+
+/// Works out what installing these would mean. Nothing on the computer changes.
+pub fn plan(ctx: &Ctx, state: &Installed, wanted: &[Repo]) -> Result<Resolved> {
+    let mut out = Resolved::default();
+    for w in wanted {
+        resolve(ctx, state, w, true, &mut vec![], &mut out)?;
+    }
+    // Roles and commands: only one package can have each.
+    for (i, p) in out.plans.iter().enumerate() {
+        let others = state
+            .packages
+            .iter()
+            .filter(|(n, _)| !out.plans.iter().any(|q| &q.manifest.name == *n));
+        for (name, other) in others {
+            if let Some(role) = p
+                .manifest
+                .provides
+                .iter()
+                .find(|r| other.provides.contains(r))
+            {
+                bail!("{} and {name} are both a {role}, and there can be one. Remove {name} first: wpm remove {name}", p.manifest.name);
+            }
+            if let Some(s) = p.shims.iter().find(|s| other.shims.contains(s)) {
+                bail!("{} and {name} both want the command {s}", p.manifest.name);
+            }
+            if within(&p.path, &other.path) || within(&other.path, &p.path) {
+                bail!(
+                    "{} would be installed into the folder of {name} ({})",
+                    p.manifest.name,
+                    other.path.display()
+                );
+            }
+        }
+        for q in &out.plans[..i] {
+            if let Some(role) = p
+                .manifest
+                .provides
+                .iter()
+                .find(|r| q.manifest.provides.contains(r))
+            {
+                bail!(
+                    "{} and {} are both a {role}, and there can be one",
+                    p.manifest.name,
+                    q.manifest.name
+                );
+            }
+            if let Some(s) = p.shims.iter().find(|s| q.shims.contains(s)) {
+                bail!(
+                    "{} and {} both want the command {s}",
+                    p.manifest.name,
+                    q.manifest.name
+                );
+            }
+            if within(&p.path, &q.path) || within(&q.path, &p.path) {
+                bail!(
+                    "{} and {} would share a folder ({})",
+                    p.manifest.name,
+                    q.manifest.name,
+                    p.path.display()
+                );
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Windows does not tell `Config.toml` from `config.toml`, nor one slash from the other. Neither does this.
+fn plain(p: &Path) -> String {
+    p.to_string_lossy().to_lowercase().replace('\\', "/")
+}
+fn within(inner: &Path, outer: &Path) -> bool {
+    Path::new(&plain(inner)).starts_with(plain(outer))
+}
+/// Whether a file is one of those to keep.
+fn kept(keep: &[PathBuf], p: &Path) -> bool {
+    keep.iter().any(|k| {
+        if cfg!(windows) {
+            plain(k) == plain(p)
+        } else {
+            k == p
+        }
+    })
+}
+
+fn resolve(
+    ctx: &Ctx,
+    state: &Installed,
+    want: &Repo,
+    asked: bool,
+    above: &mut Vec<String>,
+    out: &mut Resolved,
+) -> Result<()> {
+    let id = want.id();
+    if above.contains(&id) {
+        bail!("{} needs itself: {} → {id}", above[0], above.join(" → "));
+    }
+    if out.plans.iter().any(|p| p.repo.id() == id) {
+        return Ok(());
+    }
+    let installed = state.from_repo(&id);
+    // What something else needs is left as it is when it is there; `wpm update` is for the rest.
+    if let (false, Some(_)) = (asked, installed) {
+        return Ok(());
+    }
+    let tag = match &want.tag {
+        Some(t) => t.clone(),
+        None => ctx.source.latest(want)?,
+    };
+    if let Some((name, p)) = installed.filter(|(_, p)| p.tag == tag) {
+        if p.path.exists() {
+            out.current.push(format!("{name} {tag}"));
+            return Ok(());
+        }
+    }
+    let m = Manifest::parse(&ctx.source.manifest(want, &tag)?)
+        .with_context(|| format!("{id}@{tag}"))?;
+    let name = &m.name;
+    match (installed, state.packages.get(name)) {
+        (Some((old, _)), _) if old != name => bail!("{id} is installed as {old} and now calls itself {name}. Remove {old} first: wpm remove {old}"),
+        (None, Some(other)) => bail!("a package called {name} is installed already, from {}", other.repo),
+        _ => {}
+    }
+    if let (Some(have), Some(need)) = (ctx.build, m.min_build()?) {
+        if have < need {
+            bail!("{name} {tag} needs Windows build {need} or newer; this is build {have}");
+        }
+    }
+    let file = m.asset(&tag);
+    let assets = ctx.source.assets(want, &tag)?;
+    let Some(asset) = assets.iter().find(|a| a.name == file).cloned() else {
+        let there: Vec<&str> = assets.iter().map(|a| a.name.as_str()).collect();
+        bail!(
+            "{id}@{tag} has no file called {file}. It has: {}",
+            if there.is_empty() {
+                "nothing".into()
+            } else {
+                there.join(", ")
+            }
+        );
+    };
+    let path = paths::install_dir(&paths::expand(&m.install.path, ctx.env)?)
+        .with_context(|| format!("{name}: install.path"))?;
+    let config = m
+        .config
+        .files
+        .iter()
+        .map(|f| Ok(PathBuf::from(paths::expand(f, ctx.env)?)))
+        .collect::<Result<Vec<_>>>()
+        .with_context(|| format!("{name}: config.files"))?;
+    // Settings that stayed behind when it was removed are welcome; anything else in the folder is somebody else's.
+    let own = installed.is_some_and(|(_, p)| p.path == path);
+    if !own && path.is_dir() && !only(&path, &config) {
+        bail!("{name} wants to be installed into {}, which is there already and has things in it that wpm did not put there", path.display());
+    }
+    let shims = m.install.bin.iter().map(|b| shim_name(b)).collect();
+
+    above.push(id);
+    for d in &m.depends {
+        resolve(ctx, state, &Repo::parse(d)?, false, above, out)?;
+    }
+    above.pop();
+    out.plans.push(Plan {
+        repo: Repo {
+            tag: Some(tag.clone()),
+            ..want.clone()
+        },
+        tag,
+        manifest: m,
+        asset,
+        path,
+        config,
+        shims,
+        from: installed.map(|(_, p)| p.tag.clone()),
+    });
+    Ok(())
+}
+
+/// Carries one plan out and writes down what is installed now.
+pub fn apply(ctx: &Ctx, state: &mut Installed, plan: &Plan) -> Result<()> {
+    let m = &plan.manifest;
+    let name = &m.name;
+    let (cache, stage) = (ctx.home.join("cache"), ctx.home.join("stage").join(name));
+    std::fs::create_dir_all(&cache)
+        .with_context(|| format!("cannot create {}", cache.display()))?;
+    let file = cache.join(format!("{name}-{}", plan.asset.name));
+
+    (ctx.say)(&format!(
+        "Downloading {} ({})",
+        plan.asset.name,
+        size(plan.asset.size)
+    ));
+    ctx.source.download(&plan.asset, &file)?;
+    let sum = sha256(&file)?;
+    if let Some(want) = plan.asset.sha256.as_ref().filter(|w| **w != sum) {
+        let _ = std::fs::remove_file(&file);
+        bail!("{} is not the file that was released: its sha256 is {sum}, and it should be {want}. Nothing was installed.", plan.asset.name);
+    }
+
+    // All of the new version stands ready before the old one is touched.
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage)
+        .with_context(|| format!("cannot create {}", stage.display()))?;
+    if plan.asset.name.to_lowercase().ends_with(".zip") {
+        unzip(&file, &stage, m.install.strip)
+            .with_context(|| format!("cannot unpack {}", plan.asset.name))?;
+    } else {
+        std::fs::copy(&file, stage.join(&plan.asset.name))?;
+    }
+    for b in &m.install.bin {
+        if !stage.join(paths::inside(b)?).is_file() {
+            let _ = std::fs::remove_dir_all(&stage);
+            bail!("{name} says it has a program {b}, and {} does not hold one. Nothing was installed.", plan.asset.name);
+        }
+    }
+
+    if let Some(old) = state.packages.get(name).cloned() {
+        (ctx.say)(&format!("Replacing {name} {}", old.tag));
+        retire(ctx, name, &old, &old.config)?;
+    }
+    (ctx.say)(&format!(
+        "Installing {name} {} into {}",
+        plan.tag,
+        plan.path.display()
+    ));
+    std::fs::create_dir_all(&plan.path)
+        .with_context(|| format!("cannot create {}", plan.path.display()))?;
+    merge(&stage, &plan.path, &plan.config)?;
+    let _ = std::fs::remove_dir_all(&stage);
+    let _ = std::fs::remove_file(&file);
+
+    let bin = ctx.home.join("bin");
+    for (b, shim) in m.install.bin.iter().zip(&plan.shims) {
+        std::fs::create_dir_all(&bin)?;
+        write_shim(&bin.join(shim), &plan.path.join(b))?;
+    }
+    // Written down before any command of the package runs: whatever that does, it can be removed.
+    state.packages.insert(
+        name.clone(),
+        Package {
+            repo: plan.repo.id(),
+            tag: plan.tag.clone(),
+            asset: plan.asset.name.clone(),
+            sha256: sum,
+            path: plan.path.clone(),
+            description: m.description.clone(),
+            shims: plan.shims.clone(),
+            config: plan.config.clone(),
+            remove_run: m.remove.run.clone(),
+            provides: m.provides.clone(),
+            depends: m
+                .depends
+                .iter()
+                .map(|d| Repo::parse(d).map(|r| r.id()))
+                .collect::<Result<_>>()?,
+        },
+    );
+    state.save(&ctx.home)?;
+
+    if let Some(c) = &m.install.run {
+        (ctx.say)(&format!("Running {c}"));
+        let ok = command(ctx, c, &plan.path, true).with_context(|| {
+            format!("{name} is installed, but its setup command could not be run: {c}")
+        })?;
+        if !ok {
+            bail!("{name} is installed, but its setup command failed: {c}");
+        }
+    }
+    if let Some(c) = &m.install.start {
+        (ctx.say)(&format!("Starting {c}"));
+        command(ctx, c, &plan.path, false)
+            .with_context(|| format!("{name} is installed, but could not be started: {c}"))?;
+    }
+    Ok(())
+}
+
+/// Takes a package off the computer. The user's settings stay unless `purge` says otherwise.
+pub fn remove(ctx: &Ctx, state: &mut Installed, name: &str, purge: bool) -> Result<()> {
+    let Some(p) = state.packages.get(name).cloned() else {
+        bail!("{name} is not installed. `wpm list` shows what is.")
+    };
+    let needed = state.needed_by(name);
+    if !needed.is_empty() {
+        bail!(
+            "{name} is needed by {}. Remove {} first.",
+            needed.join(", "),
+            if needed.len() == 1 { "it" } else { "them" }
+        );
+    }
+    retire(ctx, name, &p, if purge { &[] } else { &p.config })?;
+    if purge {
+        for c in &p.config {
+            let _ = std::fs::remove_file(c);
+        }
+    }
+    state.packages.remove(name);
+    state.save(&ctx.home)
+}
+
+/// Stops a package and takes its files away, except those in `keep`.
+fn retire(ctx: &Ctx, name: &str, p: &Package, keep: &[PathBuf]) -> Result<()> {
+    // The list of what is installed is a file anyone can write to. It does not get to name a folder to empty.
+    paths::install_dir(&p.path.to_string_lossy())
+        .with_context(|| format!("the folder written down for {name} cannot be right"))?;
+    if let Some(c) = p.remove_run.as_ref().filter(|_| p.path.is_dir()) {
+        (ctx.say)(&format!("Running {c}"));
+        // A package that cannot say goodbye is removed all the same.
+        match command(ctx, c, &p.path, true) {
+            Ok(true) => {}
+            Ok(false) => (ctx.say)(&format!("Warning: `{c}` failed; going on")),
+            Err(e) => (ctx.say)(&format!(
+                "Warning: `{c}` could not be run ({e:#}); going on"
+            )),
+        }
+    }
+    for s in &p.shims {
+        let _ = std::fs::remove_file(ctx.home.join("bin").join(s));
+    }
+    if p.path.is_dir()
+        && wipe(&p.path, keep).with_context(|| {
+            format!(
+                "cannot remove the files of {name} in {}. Is it still running?",
+                p.path.display()
+            )
+        })?
+    {
+        let _ = std::fs::remove_dir(&p.path);
+    }
+    Ok(())
+}
+
+/// Whether a folder holds nothing but files in `keep`.
+fn only(dir: &Path, keep: &[PathBuf]) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.filter_map(|e| e.ok()).map(|e| e.path()).all(|p| {
+        if p.is_dir() {
+            only(&p, keep)
+        } else {
+            kept(keep, &p)
+        }
+    })
+}
+
+/// Empties a folder except for the files in `keep`. `true` when nothing is left in it.
+fn wipe(dir: &Path, keep: &[PathBuf]) -> Result<bool> {
+    let mut empty = true;
+    for e in std::fs::read_dir(dir)? {
+        let p = e?.path();
+        if kept(keep, &p) {
+            empty = false;
+        } else if p.is_dir() && !p.is_symlink() {
+            if wipe(&p, keep)? {
+                std::fs::remove_dir(&p)?;
+            } else {
+                empty = false;
+            }
+        } else {
+            std::fs::remove_file(&p).with_context(|| format!("{}", p.display()))?;
+        }
+    }
+    Ok(empty)
+}
+
+/// Moves what is in `from` into `to`. A file in `keep` that is there already stays as it is.
+fn merge(from: &Path, to: &Path, keep: &[PathBuf]) -> Result<()> {
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let (src, dst) = (e.path(), to.join(e.file_name()));
+        if src.is_dir() {
+            std::fs::create_dir_all(&dst)?;
+            merge(&src, &dst, keep)?;
+        } else if !(dst.exists() && kept(keep, &dst)) {
+            // Another drive cannot be moved to; it is copied to.
+            if std::fs::rename(&src, &dst).is_err() {
+                std::fs::copy(&src, &dst)
+                    .with_context(|| format!("cannot write {}", dst.display()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Unpacks a zip. An entry that points outside the folder ends it: such a file was made to do harm.
+fn unzip(file: &Path, to: &Path, strip: usize) -> Result<()> {
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(file)?)?;
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i)?;
+        let Some(inside) = entry.enclosed_name() else {
+            let name = entry
+                .name()
+                .map(|n| n.into_owned())
+                .unwrap_or_else(|_| format!("entry {i}"));
+            bail!("it holds a file that would land outside its folder: {name}")
+        };
+        let rel: PathBuf = inside.components().skip(strip).collect();
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let out = to.join(&rel);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&out)?;
+            continue;
+        }
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::io::copy(&mut entry, &mut std::fs::File::create(&out)?)?;
+        #[cfg(unix)]
+        if let Some(mode) = entry.unix_mode() {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&out, std::fs::Permissions::from_mode(mode & 0o777))?;
+        }
+    }
+    Ok(())
+}
+
+fn sha256(file: &Path) -> Result<String> {
+    let mut f = std::fs::File::open(file)?;
+    let (mut h, mut buf) = (Sha256::new(), vec![0u8; 1 << 16]);
+    loop {
+        match f.read(&mut buf)? {
+            0 => return Ok(hex::encode(h.finalize())),
+            n => h.update(&buf[..n]),
+        }
+    }
+}
+
+/// The command a program gets: its name without the folders and the ending.
+fn shim_name(bin: &str) -> String {
+    let stem = Path::new(bin)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if cfg!(windows) {
+        format!("{stem}.cmd")
+    } else {
+        stem
+    }
+}
+
+fn write_shim(shim: &Path, program: &Path) -> Result<()> {
+    #[cfg(windows)]
+    std::fs::write(
+        shim,
+        format!("@echo off\r\n\"{}\" %*\r\n", program.display()),
+    )?;
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(
+            shim,
+            format!("#!/bin/sh\nexec \"{}\" \"$@\"\n", program.display()),
+        )?;
+        std::fs::set_permissions(shim, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
+/// Runs a command of a package in its folder. A program that is in the folder is that one.
+/// Waited for: `true` when it ended well. Not waited for: `true` when it started.
+fn command(ctx: &Ctx, line: &str, dir: &Path, wait: bool) -> Result<bool> {
+    if !ctx.run {
+        return Ok(true);
+    }
+    let words = manifest::words(&paths::expand(line, ctx.env)?)?;
+    let Some((program, args)) = words.split_first() else {
+        bail!("the command is empty")
+    };
+    let local = dir.join(program);
+    let mut c = Command::new(if local.is_file() {
+        local.as_os_str()
+    } else {
+        program.as_ref()
+    });
+    c.args(args).current_dir(dir).env("WPM_PACKAGE_DIR", dir);
+    if wait {
+        Ok(c.status()?.success())
+    } else {
+        c.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        Ok(true)
+    }
+}
+
+pub fn size(bytes: u64) -> String {
+    match bytes {
+        0 => "size unknown".into(),
+        b if b < 1024 * 1024 => format!("{:.0} KB", (b as f64 / 1024.0).max(1.0)),
+        b => format!("{:.1} MB", b as f64 / 1024.0 / 1024.0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_and_commands() {
+        assert_eq!(size(0), "size unknown");
+        assert_eq!(size(10), "1 KB");
+        assert_eq!(size(5 * 1024 * 1024 + 1), "5.0 MB");
+        assert!(shim_name("bin/Sample.exe").starts_with("sample"));
+    }
+
+    #[test]
+    fn folders_inside_folders() {
+        assert!(within(Path::new("/a/b/c"), Path::new("/a/b")));
+        assert!(within(
+            Path::new(r"C:\Apps\Sample"),
+            Path::new(r"c:\apps\sample")
+        ));
+        assert!(!within(Path::new("/a/bc"), Path::new("/a/b")));
+    }
+
+    #[test]
+    fn wiping_keeps_what_it_is_told_to() {
+        let d = tempfile::tempdir().unwrap();
+        let keep = d.path().join("sub").join("config.toml");
+        std::fs::create_dir_all(d.path().join("sub")).unwrap();
+        std::fs::create_dir_all(d.path().join("other")).unwrap();
+        std::fs::write(&keep, "mine").unwrap();
+        std::fs::write(d.path().join("sub").join("x"), "").unwrap();
+        std::fs::write(d.path().join("other").join("y"), "").unwrap();
+        assert!(!wipe(d.path(), std::slice::from_ref(&keep)).unwrap());
+        assert!(
+            keep.exists()
+                && !d.path().join("other").exists()
+                && !d.path().join("sub").join("x").exists()
+        );
+        assert!(wipe(d.path(), &[]).unwrap());
+    }
+}

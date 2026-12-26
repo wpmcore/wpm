@@ -1,0 +1,8 @@
+# wpm is a wpm package too: wpm install wpmcore/wpm
+name = "wpm"
+description = "A package manager for the tools that make Windows better"
+
+[install]
+asset = "wpm-{version}-x64.zip"
+path = "%LOCALAPPDATA%\\Programs\\wpm"
+bin = ["wpm.exe"]

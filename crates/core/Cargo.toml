@@ -1,0 +1,22 @@
+[package]
+name = "wpm-core"
+description = "Plans and carries out installs, updates and removals of wpm packages"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+wpm-manifest.workspace = true
+anyhow.workspace = true
+hex.workspace = true
+native-tls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+toml.workspace = true
+ureq.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

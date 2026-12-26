@@ -1,0 +1,19 @@
+[package]
+name = "wpm-cli"
+description = "A package manager for the tools that make Windows better. Packages are GitHub repositories with a .wpm file."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "wpm"
+path = "src/main.rs"
+
+[dependencies]
+wpm-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-version.workspace = true

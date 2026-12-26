@@ -1,0 +1,128 @@
+//! What is installed. One file in wpm's folder; everything `remove` and `update` need is in it,
+//! so that they work without asking GitHub.
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Installed {
+    #[serde(default)]
+    pub packages: BTreeMap<String, Package>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Package {
+    /// `owner/repo`, in lower case.
+    pub repo: String,
+    pub tag: String,
+    pub asset: String,
+    /// Of the file that was installed.
+    pub sha256: String,
+    pub path: PathBuf,
+    #[serde(default)]
+    pub description: String,
+    /// The commands it was given, as files in wpm's `bin` folder.
+    #[serde(default)]
+    pub shims: Vec<String>,
+    /// The user's settings, with the variables filled in.
+    #[serde(default)]
+    pub config: Vec<PathBuf>,
+    /// What to run before its files go, with the variables still in it.
+    #[serde(default)]
+    pub remove_run: Option<String>,
+    #[serde(default)]
+    pub provides: Vec<String>,
+    /// The packages it needs, as `owner/repo` in lower case.
+    #[serde(default)]
+    pub depends: Vec<String>,
+}
+
+impl Installed {
+    fn file(home: &Path) -> PathBuf {
+        home.join("installed.toml")
+    }
+    pub fn load(home: &Path) -> Result<Installed> {
+        let f = Self::file(home);
+        match std::fs::read_to_string(&f) {
+            Ok(t) => toml::from_str(&t)
+                .with_context(|| format!("{} is damaged; nothing was changed", f.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Installed::default()),
+            Err(e) => Err(e).with_context(|| format!("cannot read {}", f.display())),
+        }
+    }
+    /// Written next to the old file and then put in its place, so that a crash leaves one of the two whole.
+    pub fn save(&self, home: &Path) -> Result<()> {
+        std::fs::create_dir_all(home)
+            .with_context(|| format!("cannot create {}", home.display()))?;
+        let (f, new) = (Self::file(home), home.join("installed.toml.new"));
+        std::fs::write(&new, toml::to_string_pretty(self)?)
+            .with_context(|| format!("cannot write {}", new.display()))?;
+        std::fs::rename(&new, &f).with_context(|| format!("cannot write {}", f.display()))?;
+        Ok(())
+    }
+    /// The installed package that comes from this repository.
+    pub fn from_repo(&self, repo: &str) -> Option<(&String, &Package)> {
+        self.packages.iter().find(|(_, p)| p.repo == repo)
+    }
+    /// The names of the packages that need this one.
+    pub fn needed_by(&self, name: &str) -> Vec<String> {
+        let Some(me) = self.packages.get(name) else {
+            return vec![];
+        };
+        self.packages
+            .iter()
+            .filter(|(n, p)| n.as_str() != name && p.depends.contains(&me.repo))
+            .map(|(n, _)| n.clone())
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn package(repo: &str, depends: &[&str]) -> Package {
+        Package {
+            repo: repo.into(),
+            tag: "v1".into(),
+            asset: "a.zip".into(),
+            sha256: "00".into(),
+            path: "/x/y".into(),
+            description: String::new(),
+            shims: vec![],
+            config: vec![],
+            remove_run: Some("a.exe --quit".into()),
+            provides: vec!["taskbar".into()],
+            depends: depends.iter().map(|d| d.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn round_trip_and_first_run() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(Installed::load(dir.path()).unwrap(), Installed::default());
+        let mut i = Installed::default();
+        i.packages.insert("a".into(), package("o/a", &[]));
+        i.save(dir.path()).unwrap();
+        assert_eq!(Installed::load(dir.path()).unwrap(), i);
+    }
+
+    #[test]
+    fn a_damaged_file_is_not_an_empty_one() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("installed.toml"), "packages = 3").unwrap();
+        assert!(Installed::load(dir.path()).is_err());
+    }
+
+    #[test]
+    fn who_needs_whom() {
+        let mut i = Installed::default();
+        i.packages.insert("base".into(), package("o/base", &[]));
+        i.packages
+            .insert("theme".into(), package("o/theme", &["o/base"]));
+        assert_eq!(i.needed_by("base"), ["theme"]);
+        assert!(i.needed_by("theme").is_empty());
+        assert_eq!(i.from_repo("o/theme").unwrap().0, "theme");
+    }
+}

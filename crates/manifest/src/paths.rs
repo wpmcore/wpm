@@ -1,0 +1,156 @@
+//! Where things are: the folder wpm keeps its own files in, and the paths a package asks for.
+use anyhow::{bail, Result};
+use std::path::{Component, Path, PathBuf};
+
+/// Looks a variable up. The real one asks the environment; tests bring their own.
+pub type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+pub fn system_env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+/// The folder for the list of what is installed, the downloads and the shims.
+pub fn home(env: Env) -> Result<PathBuf> {
+    if let Some(h) = env("WPM_HOME") {
+        return Ok(PathBuf::from(h));
+    }
+    if let Some(local) = env("LOCALAPPDATA") {
+        return Ok(Path::new(&local).join("wpm"));
+    }
+    if let Some(data) = env("XDG_DATA_HOME") {
+        return Ok(Path::new(&data).join("wpm"));
+    }
+    match env("HOME") {
+        Some(h) => Ok(Path::new(&h).join(".local").join("share").join("wpm")),
+        None => bail!("cannot tell where to keep wpm's files: set WPM_HOME"),
+    }
+}
+
+/// Replaces `%NAME%` with the value of the variable. `%%` is a percent sign.
+/// A variable that is not set is an error: a path with a hole in it leads somewhere else.
+pub fn expand(text: &str, env: Env) -> Result<String> {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find('%') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let Some(end) = after.find('%') else {
+            bail!("`{text}`: a % without its partner (write %% for a percent sign)")
+        };
+        let name = &after[..end];
+        if name.is_empty() {
+            out.push('%');
+        } else {
+            match env(name) {
+                Some(v) => out.push_str(&v),
+                None => bail!("`{text}`: the variable %{name}% is not set"),
+            }
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// A folder a package may be installed into: a full path, at least two folders deep, with no way back up.
+/// Nothing is ever installed into the root of a drive or straight into a folder like `C:\Windows`.
+pub fn install_dir(text: &str) -> Result<PathBuf> {
+    let p = PathBuf::from(text);
+    // On Windows a path is absolute with a drive; `\folder` alone is not.
+    if !p.is_absolute() {
+        bail!("`{text}` is not a full path");
+    }
+    let mut depth = 0;
+    for c in p.components() {
+        match c {
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir => bail!("`{text}` goes up with `..`"),
+            _ => {}
+        }
+    }
+    if depth < 2 {
+        bail!("`{text}` is too close to the root of the drive");
+    }
+    Ok(p)
+}
+
+/// A path inside a package: relative, and staying inside.
+pub fn inside(text: &str) -> Result<&Path> {
+    // Both kinds of slash count everywhere: the file is written on one system and may be checked on another.
+    let ok = !text.is_empty()
+        && !text.contains(':')
+        && !text.starts_with(['/', '\\'])
+        && text.split(['/', '\\']).all(|part| part != "..");
+    if !ok {
+        bail!("`{text}` must be a path inside the package");
+    }
+    Ok(Path::new(text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env(name: &str) -> Option<String> {
+        match name {
+            "LOCALAPPDATA" => Some(r"C:\Users\ada\AppData\Local".into()),
+            "HOME" => Some("/home/ada".into()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn variables_are_filled_in() {
+        assert_eq!(
+            expand(r"%LOCALAPPDATA%\Programs\Sample", &env).unwrap(),
+            r"C:\Users\ada\AppData\Local\Programs\Sample"
+        );
+        assert_eq!(
+            expand("100%% of %HOME%", &env).unwrap(),
+            "100% of /home/ada"
+        );
+        assert_eq!(expand("plain", &env).unwrap(), "plain");
+    }
+
+    #[test]
+    fn a_hole_in_a_path_is_an_error() {
+        assert!(expand(r"%NOPE%\x", &env).is_err());
+        assert!(expand("50% done", &env).is_err());
+    }
+
+    #[test]
+    fn wpm_home_wins() {
+        let e = |n: &str| {
+            (n == "WPM_HOME")
+                .then(|| "/tmp/w".to_string())
+                .or_else(|| env(n))
+        };
+        assert_eq!(home(&e).unwrap(), PathBuf::from("/tmp/w"));
+        assert!(home(&|_| None).is_err());
+    }
+
+    #[test]
+    fn install_folders_are_deep_and_full() {
+        #[cfg(windows)]
+        let (good, root, shallow) = (r"C:\Users\ada\Sample", r"C:\", r"C:\Windows");
+        #[cfg(not(windows))]
+        let (good, root, shallow) = ("/home/ada/sample", "/", "/usr");
+        assert!(install_dir(good).is_ok());
+        assert!(install_dir(root).is_err());
+        assert!(install_dir(shallow).is_err());
+        assert!(install_dir("relative/folder").is_err());
+        assert!(install_dir(&format!("{good}/../../x")).is_err());
+    }
+
+    #[test]
+    fn paths_inside_stay_inside() {
+        assert!(inside("sample.exe").is_ok());
+        assert!(inside("bin/tool.exe").is_ok());
+        assert!(inside("../tool.exe").is_err());
+        assert!(inside(r"bin\..\..\tool.exe").is_err());
+        assert!(inside(r"\tool.exe").is_err());
+        assert!(inside("/tool.exe").is_err());
+        assert!(inside(r"C:\tool.exe").is_err());
+        assert!(inside("").is_err());
+    }
+}

@@ -1,0 +1,29 @@
+# Push a tag like v0.1.0 and a release appears with wpm-0.1.0-x64.zip in it,
+# which is the file the .wpm of this repository asks for.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked -p wpm-cli
+      - name: Pack
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}".TrimStart("v")
+          Compress-Archive -Path target\release\wpm.exe -DestinationPath "wpm-$version-x64.zip"
+      - name: Publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = "${{ github.ref_name }}".TrimStart("v")
+          gh release create "${{ github.ref_name }}" "wpm-$version-x64.zip" --generate-notes
