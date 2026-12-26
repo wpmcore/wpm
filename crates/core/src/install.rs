@@ -221,8 +221,9 @@ fn resolve(
             amount(MOST_DOWNLOADED)
         );
     }
-    let path = paths::install_dir(&paths::expand(&m.install.path, ctx.env)?)
-        .with_context(|| format!("{name}: install.path"))?;
+    let own = installed.map(|(_, p)| p.path.as_path());
+    let path =
+        folder(ctx, &m.install.path, own).with_context(|| format!("{name}: install.path"))?;
     let config = m
         .config
         .files
@@ -232,7 +233,6 @@ fn resolve(
         .with_context(|| format!("{name}: config.files"))?;
     // Settings that stayed behind when it was removed are welcome; anything else in the folder is somebody else's.
     // Which those are is what wpm wrote down, not what the package says.
-    let own = installed.is_some_and(|(_, p)| p.path == path);
     let left: Vec<PathBuf> = state
         .leftovers
         .get(&id)
@@ -241,7 +241,7 @@ fn resolve(
         .filter(|l| same(&l.path, &path))
         .flat_map(credible)
         .collect();
-    if !own && path.is_dir() && !only(&path, &left) {
+    if own != Some(&path) && path.is_dir() && !only(&path, &left) {
         bail!("{name} wants to be installed into {}, which is there already and has things in it that wpm has not written down as left by {id}. Move them away first.", path.display());
     }
     let mut shims = vec![];
@@ -274,6 +274,36 @@ fn resolve(
         from: installed.map(|(_, p)| p.tag.clone()),
     });
     Ok(())
+}
+
+/// The folder a package goes into. It keeps the one it has, wherever 0.1.1 put it; a new one has to be in a
+/// place for packages.
+fn folder(ctx: &Ctx, text: &str, own: Option<&Path>) -> Result<PathBuf> {
+    let text = paths::expand(text, ctx.env)?;
+    if let (Some(own), Ok(asked)) = (own, paths::install_dir(&text)) {
+        let tidy = |p: &Path| p.components().collect::<PathBuf>();
+        if same(&tidy(own), &tidy(&asked)) {
+            return Ok(own.to_path_buf());
+        }
+    }
+    let path = paths::new_install_dir(&text, &ctx.home, ctx.env)?;
+    // Once more as the disk has it: a link or a short name such as `PROGRA~1` is a second way to a folder.
+    let (real, home) = (on_disk(&path), on_disk(&ctx.home));
+    if within(&real, &home) || within(&home, &real) {
+        return Err(paths::refused(&text, paths::WPMS_OWN, ctx.env));
+    }
+    Ok(path)
+}
+
+/// A path without links and short names, as far as it exists.
+fn on_disk(path: &Path) -> PathBuf {
+    let full = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    for there in full.ancestors() {
+        if let (Ok(real), Ok(rest)) = (there.canonicalize(), full.strip_prefix(there)) {
+            return real.join(rest);
+        }
+    }
+    full
 }
 
 /// Downloads the new version, checks it and unpacks it into `stage`. The sha256 of what was downloaded.

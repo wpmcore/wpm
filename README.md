@@ -74,7 +74,7 @@ files = ["%LOCALAPPDATA%\\Sample\\config.toml"]
 | `provides` | Roles only one installed package can fill. Two packages that are both a `taskbar` cannot be installed together. |
 | `depends` | Other packages it needs, as `owner/repo`. They are installed first, and cannot be removed while it is there. |
 | `install.asset` | The file of the release to take. `{version}` is the tag without a leading `v`, `{tag}` the tag as it is. A `.zip` is unpacked; anything else is put into the folder as it is. |
-| `install.path` | The folder it goes into. `%NAME%` is filled in from the environment, except `GITHUB_TOKEN` and `GH_TOKEN`, which no package gets to see. It must be a full path at least two folders deep. |
+| `install.path` | The folder it goes into. `%NAME%` is filled in from the environment, except `GITHUB_TOKEN` and `GH_TOKEN`, which no package gets to see. It must be a folder inside `%LOCALAPPDATA%\Programs` or `%ProgramFiles%`, not one of these itself, and not wpm's own folder. `..`, network paths and paths such as `\\?\C:\…` are refused. |
 | `install.strip` | How many leading folders of the zip to leave out. |
 | `install.bin` | Programs inside the package that get a command of their own, in wpm's `bin` folder. The command is the program's name in lower case, without its folders and ending. That must be 1 to 64 letters (a to z), digits, `.`, `-` or `_`; it cannot begin with `.` or `-`, hold `..`, or be a device name of Windows such as `nul`. No two programs of a package can get the same command, and only wpm itself gets `wpm`, with any ending. |
 | `install.run` | A command that sets the package up. wpm waits for it. |

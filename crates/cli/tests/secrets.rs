@@ -15,8 +15,13 @@ impl World {
             dir: tempfile::tempdir().unwrap(),
         }
     }
+    /// `apps` is the place for packages. It has to follow from `LOCALAPPDATA`: Windows gives every new process
+    /// a `ProgramFiles` of its own, whatever it is started with.
     fn path(&self, inside: &str) -> PathBuf {
-        self.dir.path().join(inside)
+        match inside.strip_prefix("apps") {
+            Some(rest) => self.dir.path().join(format!("local/Programs{rest}")),
+            None => self.dir.path().join(inside),
+        }
     }
     /// Publishes `eve/<name>` with this `.wpm`, whose asset is `a.txt`.
     fn release(&self, name: &str, install: &str, rest: &str) {
@@ -37,6 +42,7 @@ impl World {
             .args(args)
             .env("WPM_SOURCE", self.path("source"))
             .env("WPM_HOME", self.path("home"))
+            .env("LOCALAPPDATA", self.path("local"))
             .env("APPS", self.path("apps"))
             .env("GITHUB_TOKEN", TOKEN)
             .env("GH_TOKEN", TOKEN)

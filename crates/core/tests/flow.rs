@@ -19,7 +19,11 @@ impl World {
         }
     }
     fn apps(&self) -> PathBuf {
-        self.dir.path().join("apps")
+        self.local().join("Programs")
+    }
+    /// `%LOCALAPPDATA%` of the made-up computer.
+    fn local(&self) -> PathBuf {
+        self.dir.path().join("local")
     }
     fn home(&self) -> PathBuf {
         self.dir.path().join("wpm")
@@ -57,7 +61,12 @@ fn with<T>(
     f: impl FnOnce(&Ctx) -> T,
 ) -> T {
     let apps = w.apps().to_string_lossy().into_owned();
-    let env = move |n: &str| (n == "APPS").then(|| apps.clone());
+    let local = w.local().to_string_lossy().into_owned();
+    let env = move |n: &str| match n {
+        "APPS" => Some(apps.clone()),
+        "LOCALAPPDATA" => Some(local.clone()),
+        _ => None,
+    };
     f(&Ctx {
         source,
         home: w.home(),
@@ -660,6 +669,148 @@ fn a_package_cannot_choose_any_folder() {
     let inside = "name = \"cuckoo\"\n[install]\nasset = \"c.zip\"\npath = \"%APPS%/tool/nest\"\n";
     w.release("eve/cuckoo", "v1", inside, "c.zip", &[("a", "")]);
     assert!(install(&w, &["eve/cuckoo"]).is_err());
+}
+
+/// Publishes a version of `ada/old` that goes into this folder. It holds `tool`, and has a command and a setting.
+fn old(w: &World, tag: &str, folder: &Path) {
+    let folder = folder.display();
+    let text = format!("name = \"old\"\n[install]\nasset = \"old.zip\"\npath = '{folder}'\nbin = [\"tool\"]\n[config]\nfiles = ['{folder}/config.toml']\n");
+    w.release("ada/old", tag, &text, "old.zip", &[("tool", tag)]);
+}
+
+/// With `ada/old` v1 installed where 0.1.1 still put packages: outside the places for new ones.
+fn installed_by_0_1_1() -> (World, PathBuf) {
+    let w = World::new();
+    let (inside, outside) = (w.apps().join("old"), w.dir.path().join("tools").join("old"));
+    old(&w, "v1", &inside);
+    install(&w, &["ada/old"]).unwrap();
+    std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+    std::fs::rename(&inside, &outside).unwrap();
+    std::fs::write(outside.join("config.toml"), "mine").unwrap();
+    let mut state = w.state();
+    let p = state.packages.get_mut("old").unwrap();
+    p.path = outside.clone();
+    p.config = vec![outside.join("config.toml")];
+    state.save(&w.home()).unwrap();
+    (w, outside)
+}
+
+#[test]
+fn a_new_package_outside_the_places_for_packages_is_refused_in_the_plan() {
+    let w = World::new();
+    let places = w.apps();
+    for folder in [
+        w.dir.path().join("tools").join("old"),
+        w.local().join("old"),
+        places.clone(),
+        w.home().join("bin"),
+        PathBuf::from(format!(r"\\?\{}", places.join("old").display())),
+    ] {
+        old(&w, "v1", &folder);
+        let e = match planned(&w, &["ada/old"]) {
+            Ok(_) => panic!("{} was planned", folder.display()),
+            Err(e) => format!("{e:#}"),
+        };
+        for part in [
+            "old: ",
+            &*folder.to_string_lossy(),
+            &*places.to_string_lossy(),
+        ] {
+            assert!(e.contains(part), "{part} is not in: {e}");
+        }
+    }
+    old(&w, "v1", &places.join("old"));
+    assert_eq!(planned(&w, &["ada/old"]).unwrap(), 1);
+}
+
+#[test]
+fn a_package_of_0_1_1_is_removed_from_where_it_is() {
+    for purge in [false, true] {
+        let (w, outside) = installed_by_0_1_1();
+        let shim = w
+            .home()
+            .join("bin")
+            .join(&w.state().packages["old"].shims[0]);
+        assert!(shim.is_file());
+        remove(&w, "old", purge).unwrap();
+        assert!(!outside.join("tool").exists() && !shim.exists());
+        assert_eq!(outside.join("config.toml").exists(), !purge);
+        assert!(w.state().packages.is_empty());
+    }
+}
+
+#[test]
+fn a_package_of_0_1_1_is_updated_where_it_is() {
+    let (w, outside) = installed_by_0_1_1();
+    // The same folder, written in another way.
+    let text = format!("{}/./tools//old/", w.dir.path().display());
+    old(&w, "v2", Path::new(&text));
+    install(&w, &["ada/old"]).unwrap();
+    assert_eq!(read(outside.join("tool")), "v2");
+    assert_eq!(read(outside.join("config.toml")), "mine");
+    assert_eq!(w.state().packages["old"].tag, "v2");
+    assert!(w.state().leftovers.is_empty());
+}
+
+#[test]
+fn an_update_that_moves_goes_to_a_place_for_packages() {
+    let (w, outside) = installed_by_0_1_1();
+    for elsewhere in [
+        w.dir.path().join("tools/new"),
+        outside.join("deeper"),
+        w.apps(),
+    ] {
+        old(&w, "v2", &elsewhere);
+        assert!(
+            install(&w, &["ada/old"]).is_err(),
+            "{}",
+            elsewhere.display()
+        );
+        assert_eq!(read(outside.join("tool")), "v1");
+        assert_eq!(w.state().packages["old"].tag, "v1");
+    }
+    old(&w, "v2", &w.apps().join("old"));
+    install(&w, &["ada/old"]).unwrap();
+    assert_eq!(read(w.apps().join("old").join("tool")), "v2");
+    assert!(!outside.join("tool").exists());
+    // From there the way back is closed.
+    old(&w, "v3", &outside);
+    assert!(install(&w, &["ada/old"]).is_err());
+}
+
+#[test]
+fn a_link_does_not_hide_the_folder_of_wpm_itself() {
+    let w = World::new();
+    // wpm's folder is in a place for packages here, and there is a second way to it.
+    let home = w.apps().join("kept").join("wpm");
+    std::fs::create_dir_all(&home).unwrap();
+    link_folder(&w.apps().join("door"), &w.apps().join("kept"));
+    let src = w.source();
+    for (folder, fine) in [
+        ("kept/wpm/bin", false),
+        ("door/wpm/bin", false),
+        ("door/wpm", false),
+        ("door", false),
+        ("door/other", true),
+    ] {
+        old(&w, "v1", &w.apps().join(folder));
+        let r = with(&w, &src, None, false, |ctx| {
+            let ctx = Ctx {
+                home: home.clone(),
+                ..*ctx
+            };
+            install::plan(
+                &ctx,
+                &Installed::default(),
+                &[Repo::parse("ada/old").unwrap()],
+            )
+        });
+        assert_eq!(r.is_ok(), fine, "{folder}");
+        if let Err(e) = r {
+            let e = format!("{e:#}");
+            assert!(e.contains("wpm's own"), "{e}");
+        }
+    }
 }
 
 /// A host that vouches for a checksum, right or wrong.

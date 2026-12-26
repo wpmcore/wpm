@@ -24,3 +24,5 @@
   package can make the same one, and no other package can take the command `wpm`. A command works from a folder
   with a `%` in its name.
 - `wpm remove` and `wpm update` delete command files in wpm's own `bin` folder only, whatever `installed.toml` says.
+- A package is installed into a folder inside `%LOCALAPPDATA%\Programs` or `%ProgramFiles%`, and nowhere else. One
+  that 0.1.1 installed elsewhere can still be removed, and updated as long as it stays in its folder.

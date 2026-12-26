@@ -36,7 +36,8 @@ impl World {
             .args(args)
             .env("WPM_SOURCE", self.path("source"))
             .env("WPM_HOME", self.path("home"))
-            .env("APPS", self.path("apps"))
+            .env("LOCALAPPDATA", self.path("local"))
+            .env("APPS", self.path("local/Programs"))
             .output()
             .unwrap();
         let text = String::from_utf8(out.stdout).unwrap() + &String::from_utf8(out.stderr).unwrap();

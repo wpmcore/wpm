@@ -374,7 +374,9 @@ fn check(file: Option<PathBuf>) -> Result<()> {
         m.asset("v1.2.3")
     );
     // On this computer; the variables may be set differently elsewhere.
-    match paths::expand(&m.install.path, &system_env).and_then(|p| paths::install_dir(&p)) {
+    let folder = paths::expand(&m.install.path, &system_env)
+        .and_then(|p| paths::new_install_dir(&p, &paths::home(&system_env)?, &system_env));
+    match folder {
         Ok(p) => line!("  folder     {}", p.display()),
         Err(e) => line!("  folder     {}   (here: {e:#})", m.install.path),
     }
