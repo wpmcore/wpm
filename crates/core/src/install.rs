@@ -6,7 +6,7 @@
 use crate::manifest::{self, Manifest, Repo};
 use crate::paths::{self, Env};
 use crate::source::{Asset, Source};
-use crate::state::{Installed, Package};
+use crate::state::{Installed, Leftovers, Package};
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -121,15 +121,21 @@ fn plain(p: &Path) -> String {
 fn within(inner: &Path, outer: &Path) -> bool {
     Path::new(&plain(inner)).starts_with(plain(outer))
 }
+fn same(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        plain(a) == plain(b)
+    } else {
+        a == b
+    }
+}
 /// Whether a file is one of those to keep.
 fn kept(keep: &[PathBuf], p: &Path) -> bool {
-    keep.iter().any(|k| {
-        if cfg!(windows) {
-            plain(k) == plain(p)
-        } else {
-            k == p
-        }
-    })
+    keep.iter().any(|k| same(k, p))
+}
+/// Whether a file that was written down is in this folder. The list of what is installed is a file anyone
+/// can write to, so a `..` is looked for again: it can lead out of the folder.
+fn belongs(file: &Path, folder: &Path) -> bool {
+    within(file, folder) && paths::config_file(&file.to_string_lossy()).is_ok()
 }
 
 fn resolve(
@@ -198,9 +204,18 @@ fn resolve(
         .collect::<Result<Vec<_>>>()
         .with_context(|| format!("{name}: config.files"))?;
     // Settings that stayed behind when it was removed are welcome; anything else in the folder is somebody else's.
+    // Which those are is what wpm wrote down, not what the package says.
     let own = installed.is_some_and(|(_, p)| p.path == path);
-    if !own && path.is_dir() && !only(&path, &config) {
-        bail!("{name} wants to be installed into {}, which is there already and has things in it that wpm did not put there", path.display());
+    let left: Vec<PathBuf> = state
+        .leftovers
+        .get(&id)
+        .into_iter()
+        .flatten()
+        .filter(|l| same(&l.path, &path))
+        .flat_map(credible)
+        .collect();
+    if !own && path.is_dir() && !only(&path, &left) {
+        bail!("{name} wants to be installed into {}, which is there already and has things in it that wpm has not written down as left by {id}. Move them away first.", path.display());
     }
     let shims = m.install.bin.iter().map(|b| shim_name(b)).collect();
 
@@ -266,6 +281,11 @@ pub fn apply(ctx: &Ctx, state: &mut Installed, plan: &Plan) -> Result<()> {
     if let Some(old) = state.packages.get(name).cloned() {
         (ctx.say)(&format!("Replacing {name} {}", old.tag));
         retire(ctx, name, &old, &old.config)?;
+        // It moves to another folder. What stays in this one is still its own, should it come back.
+        // Looked up now, as the new folder can be inside the old one.
+        if !same(&old.path, &plan.path) {
+            write_down_left(state, &old);
+        }
     }
     (ctx.say)(&format!(
         "Installing {name} {} into {}",
@@ -304,6 +324,9 @@ pub fn apply(ctx: &Ctx, state: &mut Installed, plan: &Plan) -> Result<()> {
                 .collect::<Result<_>>()?,
         },
     );
+    // What it left behind in this folder before is part of it again.
+    forget_left(state, &plan.repo.id(), &plan.path);
+    forget_gone(state);
     state.save(&ctx.home)?;
 
     if let Some(c) = &m.install.run {
@@ -325,8 +348,7 @@ pub fn apply(ctx: &Ctx, state: &mut Installed, plan: &Plan) -> Result<()> {
 
 /// Whether purging a package deletes this settings file of it: only when it is in the package's own folder.
 pub fn purged(p: &Package, file: &Path) -> bool {
-    // The paths come from a file anyone can write to, so a `..` is looked for again: it can lead out of the folder.
-    within(file, &p.path) && paths::config_file(&file.to_string_lossy()).is_ok()
+    belongs(file, &p.path)
 }
 
 /// Takes a package off the computer. The user's settings stay unless `purge` says otherwise,
@@ -354,7 +376,65 @@ pub fn remove(ctx: &Ctx, state: &mut Installed, name: &str, purge: bool) -> Resu
         }
     }
     state.packages.remove(name);
+    if purge {
+        forget_left(state, &p.repo, &p.path);
+    } else {
+        write_down_left(state, &p);
+    }
+    forget_gone(state);
     state.save(&ctx.home)
+}
+
+/// Writes down which files are still in the folder of a package that has gone from it.
+fn write_down_left(state: &mut Installed, p: &Package) {
+    forget_left(state, &p.repo, &p.path);
+    let mut files = vec![];
+    // A folder that cannot be read is not written down, and then it is not taken for the package's own later.
+    if p.path.is_dir() && list(&p.path, &mut files).is_ok() {
+        let path = p.path.clone();
+        let folders = state.leftovers.entry(p.repo.clone()).or_default();
+        folders.push(Leftovers { path, files });
+    }
+}
+
+fn forget_left(state: &mut Installed, repo: &str, folder: &Path) {
+    if let Some(folders) = state.leftovers.get_mut(repo) {
+        folders.retain(|l| !same(&l.path, folder));
+    }
+}
+
+/// The files of a record that can be right: in the folder it names, and that a folder a package can have.
+fn credible(l: &Leftovers) -> Vec<PathBuf> {
+    if paths::install_dir(&l.path.to_string_lossy()).is_err() {
+        return vec![];
+    }
+    let files = l.files.iter().filter(|f| belongs(f, &l.path));
+    files.cloned().collect()
+}
+
+/// Drops from the record what the user has removed since. A file that turns up there later is not wpm's.
+fn forget_gone(state: &mut Installed) {
+    state.leftovers.retain(|_, folders| {
+        folders.retain_mut(|l| {
+            l.files = credible(l);
+            l.files.retain(|f| f.symlink_metadata().is_ok());
+            !l.files.is_empty()
+        });
+        !folders.is_empty()
+    });
+}
+
+/// Lists the files in a folder and the folders in it. Links to folders are not followed and not listed.
+fn list(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    for e in std::fs::read_dir(dir)? {
+        let p = e?.path();
+        if !p.is_dir() {
+            out.push(p);
+        } else if !p.is_symlink() {
+            list(&p, out)?;
+        }
+    }
+    Ok(())
 }
 
 /// Stops a package and takes its files away, except those in `keep`.
@@ -389,13 +469,17 @@ fn retire(ctx: &Ctx, name: &str, p: &Package, keep: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-/// Whether a folder holds nothing but files in `keep`.
+/// Whether a folder holds nothing but files in `keep`. A link to a folder is not looked into: what is
+/// written there would land somewhere else.
 fn only(dir: &Path, keep: &[PathBuf]) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(mut entries) = std::fs::read_dir(dir) else {
         return false;
     };
-    entries.filter_map(|e| e.ok()).map(|e| e.path()).all(|p| {
-        if p.is_dir() {
+    entries.all(|e| {
+        let Ok(p) = e.map(|e| e.path()) else {
+            return false;
+        };
+        if p.is_dir() && !p.is_symlink() {
             only(&p, keep)
         } else {
             kept(keep, &p)

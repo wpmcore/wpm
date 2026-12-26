@@ -202,9 +202,14 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 return Ok(());
             }
+            // As if nothing were installed, but settings a removed package left are still its own.
+            let fresh = Installed {
+                leftovers: state.leftovers.clone(),
+                ..Installed::default()
+            };
             let r = install::plan(
                 &ctx,
-                &Installed::default(),
+                &fresh,
                 &[Repo::parse(&package).context("not an installed package either")?],
             )?;
             r.plans.iter().for_each(show);

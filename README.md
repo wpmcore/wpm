@@ -116,7 +116,7 @@ its commands run as you. wpm shows you what they are; whether to trust the repos
 
 | | |
 |---|---|
-| `%LOCALAPPDATA%\wpm\installed.toml` | what is installed |
+| `%LOCALAPPDATA%\wpm\installed.toml` | what is installed, and which settings packages left behind |
 | `%LOCALAPPDATA%\wpm\bin` | the commands of packages; put it on your `PATH` |
 | `WPM_HOME` | another folder for both of these |
 | `GITHUB_TOKEN` | lets GitHub answer more often than 60 times an hour |

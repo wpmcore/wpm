@@ -9,6 +9,20 @@ use std::path::{Path, PathBuf};
 pub struct Installed {
     #[serde(default)]
     pub packages: BTreeMap<String, Package>,
+    /// What packages left behind when they were removed or moved to another folder, by the repository they
+    /// came from: `owner/repo` in lower case. One entry for each folder.
+    /// Not in the files of wpm 0.1.1 and older.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub leftovers: BTreeMap<String, Vec<Leftovers>>,
+}
+
+/// The user's settings that stayed when a package went from a folder.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Leftovers {
+    /// The folder the package was in.
+    pub path: PathBuf,
+    /// The files that are still in it, as full paths.
+    pub files: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -106,6 +120,29 @@ mod tests {
         i.packages.insert("a".into(), package("o/a", &[]));
         i.save(dir.path()).unwrap();
         assert_eq!(Installed::load(dir.path()).unwrap(), i);
+    }
+
+    #[test]
+    fn a_file_from_before_leftovers_were_recorded_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        // As wpm 0.1.1 writes it.
+        let old = r#"[packages.sample]
+repo = "ada/sample"
+tag = "v1.0.0"
+asset = "sample-1.0.0.zip"
+sha256 = "00"
+path = '/apps/sample'
+description = "A taskbar"
+shims = ["sample.cmd"]
+config = ['/apps/sample/config.toml']
+remove_run = "sample.exe --quit"
+provides = ["taskbar"]
+depends = []
+"#;
+        std::fs::write(dir.path().join("installed.toml"), old).unwrap();
+        let i = Installed::load(dir.path()).unwrap();
+        assert_eq!(i.packages["sample"].repo, "ada/sample");
+        assert!(i.leftovers.is_empty());
     }
 
     #[test]

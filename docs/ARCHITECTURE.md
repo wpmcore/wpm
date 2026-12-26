@@ -17,6 +17,7 @@ wpm/
 │   └── web/               wpm-web        planned: the website, compiled to WebAssembly
 ├── docs/                  this file and other documents
 ├── .wpm                   wpm is a wpm package too
+├── CHANGELOG.md           what changed in each version
 ├── Cargo.toml             the workspace: members, shared version, shared dependencies
 └── README.md
 ```

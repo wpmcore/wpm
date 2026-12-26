@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use wpm_core::install::{self, Ctx, Resolved};
 use wpm_core::manifest::Repo;
 use wpm_core::source::{Asset, Folder, Found, Source};
-use wpm_core::state::Installed;
+use wpm_core::state::{Installed, Leftovers};
 
 struct World {
     dir: tempfile::TempDir,
@@ -259,6 +259,243 @@ fn a_config_file_must_be_a_full_path_that_does_not_go_up() {
         assert!(e.contains(name) && e.contains(end), "{e}");
         assert!(!w.apps().join(name).exists() && w.state().packages.is_empty());
     }
+}
+
+/// A package that wants the folder `sample` and says that `config.toml` in it is its settings file.
+fn wants_sample(name: &str) -> String {
+    format!("name = \"{name}\"\n[install]\nasset = \"{name}.zip\"\npath = \"%APPS%/sample\"\n[config]\nfiles = [\"%APPS%/sample/config.toml\"]\n")
+}
+
+#[test]
+fn a_folder_is_not_a_packages_own_because_it_lists_the_files_in_it() {
+    let w = World::new();
+    let dir = w.apps().join("sample");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.toml"), "of another program").unwrap();
+    w.release(
+        "eve/sample",
+        "v1",
+        &wants_sample("sample"),
+        "sample.zip",
+        &[("a", "")],
+    );
+    let Err(e) = install(&w, &["eve/sample"]) else {
+        panic!("{} was accepted as install folder", dir.display())
+    };
+    assert!(e.to_string().contains("there already"), "{e:#}");
+    assert_eq!(read(dir.join("config.toml")), "of another program");
+    assert!(!dir.join("a").exists() && w.state().packages.is_empty());
+}
+
+#[test]
+fn settings_left_behind_welcome_the_same_package_back() {
+    let w = World::new();
+    let dir = w.apps().join("sample");
+    w.release(
+        "ada/sample",
+        "v1",
+        &wants_sample("sample"),
+        "sample.zip",
+        &[("a", ""), ("config.toml", "default")],
+    );
+    install(&w, &["ada/sample"]).unwrap();
+    std::fs::write(dir.join("config.toml"), "mine").unwrap();
+    remove(&w, "sample", false).unwrap();
+    assert!(!dir.join("a").exists());
+    install(&w, &["Ada/Sample"]).unwrap();
+    assert!(dir.join("a").exists());
+    assert_eq!(read(dir.join("config.toml")), "mine");
+}
+
+#[test]
+fn settings_left_behind_do_not_let_another_repository_in() {
+    let w = World::new();
+    let dir = w.apps().join("sample");
+    let files = [("a", ""), ("config.toml", "default")];
+    w.release(
+        "ada/sample",
+        "v1",
+        &wants_sample("sample"),
+        "sample.zip",
+        &files,
+    );
+    install(&w, &["ada/sample"]).unwrap();
+    remove(&w, "sample", false).unwrap();
+    // Neither under its own name nor under the same one.
+    for name in ["cuckoo", "sample"] {
+        let repo = format!("eve/{name}");
+        w.release(
+            &repo,
+            "v1",
+            &wants_sample(name),
+            &format!("{name}.zip"),
+            &files,
+        );
+        assert!(install(&w, &[&repo]).is_err(), "{repo} was let in");
+        assert!(!dir.join("a").exists() && w.state().packages.is_empty());
+    }
+}
+
+#[test]
+fn the_record_of_what_was_left_goes_when_it_is_no_longer_true() {
+    let w = World::new();
+    let dir = w.apps().join("sample");
+    w.release(
+        "ada/sample",
+        "v1",
+        &wants_sample("sample"),
+        "sample.zip",
+        &[("a", ""), ("config.toml", "default")],
+    );
+    w.release(
+        "ada/other",
+        "v1",
+        &wpm("other", ""),
+        "other-1.zip",
+        &[("a", "")],
+    );
+    install(&w, &["ada/sample"]).unwrap();
+    assert!(w.state().leftovers.is_empty());
+    remove(&w, "sample", false).unwrap();
+    let left = &w.state().leftovers["ada/sample"];
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].path, dir);
+    assert_eq!(left[0].files, [dir.join("config.toml")]);
+
+    // Installed again, and then purged.
+    install(&w, &["ada/sample"]).unwrap();
+    assert!(w.state().leftovers.is_empty());
+    remove(&w, "sample", true).unwrap();
+    assert!(w.state().leftovers.is_empty() && !dir.exists());
+
+    // Left once more, and removed by the user: the next change forgets it.
+    install(&w, &["ada/sample"]).unwrap();
+    remove(&w, "sample", false).unwrap();
+    std::fs::remove_file(dir.join("config.toml")).unwrap();
+    install(&w, &["ada/other"]).unwrap();
+    assert!(w.state().leftovers.is_empty());
+    // A file of that name that turns up later is not the package's.
+    std::fs::write(dir.join("config.toml"), "of another program").unwrap();
+    assert!(install(&w, &["ada/sample"]).is_err());
+}
+
+/// Publishes a version of `ada/mover` that goes into this folder and has its settings there.
+fn mover(w: &World, tag: &str, folder: &str) {
+    let text = format!("name = \"mover\"\n[install]\nasset = \"mover.zip\"\npath = \"%APPS%/{folder}\"\n[config]\nfiles = [\"%APPS%/{folder}/config.toml\"]\n");
+    let files = [("a", tag), ("config.toml", "default")];
+    w.release("ada/mover", tag, &text, "mover.zip", &files);
+}
+
+#[test]
+fn a_package_that_moved_to_another_folder_can_move_back() {
+    let w = World::new();
+    mover(&w, "v1", "here");
+    mover(&w, "v2", "there");
+    let (here, there) = (w.apps().join("here"), w.apps().join("there"));
+    install(&w, &["ada/mover@v1"]).unwrap();
+    std::fs::write(here.join("config.toml"), "mine").unwrap();
+    install(&w, &["ada/mover@v2"]).unwrap();
+    assert!(!here.join("a").exists());
+    // Back and forth: the settings of each folder are still the user's.
+    std::fs::write(there.join("config.toml"), "mine too").unwrap();
+    install(&w, &["ada/mover@v1"]).unwrap();
+    assert_eq!(read(here.join("a")), "v1");
+    assert_eq!(read(here.join("config.toml")), "mine");
+    install(&w, &["ada/mover@v2"]).unwrap();
+    assert_eq!(read(there.join("config.toml")), "mine too");
+}
+
+#[test]
+fn a_package_that_moved_can_move_back_after_more_updates() {
+    let w = World::new();
+    mover(&w, "v1", "here");
+    mover(&w, "v2", "there");
+    mover(&w, "v3", "there");
+    for tag in ["v1", "v2", "v3"] {
+        install(&w, &[&format!("ada/mover@{tag}")]).unwrap();
+    }
+    install(&w, &["ada/mover@v1"]).unwrap();
+    // Nor does removing it from one folder forget the other.
+    remove(&w, "mover", false).unwrap();
+    install(&w, &["ada/mover@v3"]).unwrap();
+    remove(&w, "mover", true).unwrap();
+    install(&w, &["ada/mover@v1"]).unwrap();
+}
+
+#[test]
+fn a_record_that_cannot_be_right_opens_no_folder() {
+    let w = World::new();
+    let dir = w.apps().join("sample");
+    let file = dir.join("config.toml");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(&file, "of another program").unwrap();
+    w.release(
+        "eve/sample",
+        "v1",
+        &wants_sample("sample"),
+        "sample.zip",
+        &[("a", "")],
+    );
+    let go_up = dir.join("..").join("sample").join("config.toml");
+    for (path, file) in [
+        // The file is there, but the record is of another folder.
+        (w.apps().join("elsewhere"), file.clone()),
+        (w.apps(), file.clone()),
+        // The folder is right, the file is written with a way out.
+        (dir.clone(), go_up),
+    ] {
+        let mut state = Installed::default();
+        let files = vec![file];
+        state
+            .leftovers
+            .insert("eve/sample".into(), vec![Leftovers { path, files }]);
+        state.save(&w.home()).unwrap();
+        assert!(install(&w, &["eve/sample"]).is_err(), "{state:?}");
+        assert_eq!(read(dir.join("config.toml")), "of another program");
+    }
+    // The last of them, with the way out, is not written back either.
+    w.release(
+        "ada/other",
+        "v1",
+        &wpm("other", ""),
+        "other-1.zip",
+        &[("a", "")],
+    );
+    install(&w, &["ada/other"]).unwrap();
+    assert!(w.state().leftovers.is_empty());
+}
+
+/// A link to a folder. On Windows a junction, which anyone may make.
+fn link_folder(link: &Path, to: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(to, link).unwrap();
+    #[cfg(windows)]
+    assert!(std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .args([link, to])
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success());
+}
+
+#[test]
+fn a_folder_with_a_link_in_it_is_not_an_empty_one() {
+    let w = World::new();
+    let (dir, elsewhere) = (w.apps().join("tool"), w.dir.path().join("elsewhere"));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    link_folder(&dir.join("sub"), &elsewhere);
+    w.release(
+        "ada/tool",
+        "v1",
+        &wpm("tool", ""),
+        "tool-1.zip",
+        &[("sub/a", "")],
+    );
+    let r = install(&w, &["ada/tool"]);
+    assert!(!elsewhere.join("a").exists(), "it wrote through the link");
+    assert!(r.is_err());
 }
 
 #[test]
