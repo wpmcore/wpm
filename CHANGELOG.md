@@ -29,5 +29,9 @@
   wpm 0.1.1 cannot install a package whose `.wpm` lacks it.
 - A package that 0.1.1 installed elsewhere can still be removed. Its next update moves it to the new folder; the
   plan names both, and settings in the old folder stay there.
-- The name of a package cannot end in a dot or be a device name of Windows such as `nul`.
+- The name of a package cannot end in a dot or be a device name of Windows such as `nul`. No package but wpm itself
+  can be called `wpm`.
+- Whatever `installed.toml` says, `wpm remove` and `wpm update` do not empty wpm's own folder, or anything in it but
+  the folder of one package. A package with such a folder written down is still removed from the list, with a
+  warning that names the folder.
 - `WPM_HOME` cannot be a folder on a network.

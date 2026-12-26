@@ -149,13 +149,16 @@ fn run(cli: Cli) -> Result<()> {
                 };
                 line!("{n} {}", p.tag);
                 line!("  folder     {}", p.path.display());
+                if let Err(e) = install::is_packages(&ctx.home, &p.path) {
+                    line!("  not touched, as that cannot be its folder: {e:#}");
+                }
                 if let Some(c) = &p.remove_run {
                     line!("  runs       {c}");
                 }
                 for c in &p.config {
                     line!(
                         "  {}  {}",
-                        if purge && install::purged(p, c) {
+                        if purge && install::purged(&ctx.home, p, c) {
                             "deletes  "
                         } else {
                             "keeps    "

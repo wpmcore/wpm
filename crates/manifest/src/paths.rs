@@ -70,12 +70,17 @@ pub fn expand(text: &str, env: Env) -> Result<String> {
     Ok(out)
 }
 
+/// Whether this is the path of a network or a device: `\\server\share`, `\\?\` or `\\.\`, with either slash.
+pub fn is_remote(text: &str) -> bool {
+    // Told apart here and not by `Path`, which knows only the ways to write a path of the system it runs on.
+    text.chars().take_while(|c| matches!(c, '/' | '\\')).count() > 1
+}
+
 /// A folder a package can be in: a full path on this computer, at least two folders deep, with no way back up.
 /// wpm picks the folder of every package itself. This is for one that was written down: wpm 0.1.1 let packages
 /// choose, and the list of what is installed is a file anyone can write to.
 pub fn install_dir(text: &str) -> Result<PathBuf> {
-    // Told apart here and not by `Path`, which knows only the ways to write a path of the system it runs on.
-    if text.chars().take_while(|c| matches!(c, '/' | '\\')).count() > 1 {
+    if is_remote(text) {
         bail!("`{text}` is the path of a network or a device");
     }
     let p = PathBuf::from(text);

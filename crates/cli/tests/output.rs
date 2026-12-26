@@ -107,6 +107,28 @@ fn the_plan_of_a_move_names_both_folders() {
 }
 
 #[test]
+fn removal_says_beforehand_that_it_leaves_a_folder_alone() {
+    let w = World::new("v1");
+    w.wpm(&["install", "eve/trap", "--yes"]);
+    let file = w.path("home/installed.toml");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let path = text.lines().find(|l| l.starts_with("path = ")).unwrap();
+    let home = w.path("home").display().to_string();
+    let config = format!("path = '{home}'\nconfig = ['{home}/installed.toml']");
+    let text = text.replace("config = []\n", "").replace(path, &config);
+    std::fs::write(&file, text).unwrap();
+    let said = w.wpm(&["remove", "trap", "--purge", "--yes"]);
+    let (plan, _) = said.split_once("Removing").unwrap();
+    assert!(
+        plan.contains("not touched") && plan.contains("keeps"),
+        "{said}"
+    );
+    assert!(!plan.contains("deletes"), "{said}");
+    assert!(w.wpm(&["list"]).contains("Nothing is installed"));
+    assert!(w.path("home/apps/trap/trap-v1.txt").exists());
+}
+
+#[test]
 fn check_says_that_the_folder_is_not_up_to_the_package() {
     let w = World::new("v1");
     let file = w.path("source/eve/trap/v1/.wpm");

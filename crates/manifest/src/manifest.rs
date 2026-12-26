@@ -79,8 +79,7 @@ impl Manifest {
 
     fn check(&self) -> Result<()> {
         self.check_characters()?;
-        name(&self.name)?;
-        folder_name(&self.name)?;
+        package_name(&self.name)?;
         for p in &self.provides {
             name(p).with_context(|| format!("provides `{p}`"))?;
         }
@@ -220,8 +219,9 @@ fn name(n: &str) -> Result<()> {
     Ok(())
 }
 
-/// The name of a package is the name of its folder too.
-fn folder_name(n: &str) -> Result<()> {
+/// Whether this can be the name of a package, which is the name of its folder too.
+pub fn package_name(n: &str) -> Result<()> {
+    name(n)?;
     // Windows drops a dot at the end, which would make `tool.` the folder of `tool`.
     if n.ends_with('.') || paths::is_device(n) {
         bail!("the name `{n}` cannot be used: the package gets a folder of that name, and to Windows it is a device such as `nul`, or ends in a dot");

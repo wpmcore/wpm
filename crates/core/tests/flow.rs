@@ -1,4 +1,5 @@
 //! Whole runs against a folder of packages: no network, a made-up computer in a temporary folder.
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use wpm_core::github::GitHub;
@@ -739,10 +740,11 @@ fn nothing_is_installed_into_the_folder_a_package_moves_out_of() {
     let (w, outside) = installed_by_0_1_1();
     old(&w, "v2", &outside);
     w.release("ada/new", "v1", &wpm("new", ""), "new-1.zip", &[("a", "")]);
-    // 0.1.1 let a package have the folder that holds all the others now: by its name, or by a second way to it.
+    // Another program changes installed.toml: the folder of the new one, by its name and by a second way to it.
     link_folder(&w.dir.path().join("door"), &w.home());
     std::fs::create_dir_all(w.apps()).unwrap();
-    for folder in [w.apps(), w.dir.path().join("door").join("apps")] {
+    for home in [w.home(), w.dir.path().join("door")] {
+        let folder = home.join("apps").join("new");
         let mut state = w.state();
         state.packages.get_mut("old").unwrap().path = folder.clone();
         state.save(&w.home()).unwrap();
@@ -767,10 +769,271 @@ fn a_stored_folder_on_a_network_or_a_device_is_not_emptied() {
         let path = format!("{start}{}", outside.display());
         state.packages.get_mut("old").unwrap().path = path.into();
         state.save(&w.home()).unwrap();
-        let e = format!("{:#}", remove(&w, "old", true).unwrap_err());
-        assert!(e.contains("cannot be right"), "{e}");
+        remove(&w, "old", true).unwrap();
+        assert!(w.state().packages.is_empty());
         assert_eq!(read(outside.join("tool")), "v1");
+        state.save(&w.home()).unwrap();
     }
+}
+
+/// Every file of this world and what is in it, but for the list of what is installed.
+fn all_files(w: &World) -> BTreeMap<PathBuf, String> {
+    fn add(dir: &Path, all: &mut BTreeMap<PathBuf, String>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_symlink() || p.ends_with("installed.toml") {
+                continue;
+            }
+            if p.is_dir() {
+                add(&p, all);
+            } else {
+                let text = String::from_utf8_lossy(&std::fs::read(&p).unwrap()).into_owned();
+                all.insert(p, text);
+            }
+        }
+    }
+    let mut all = BTreeMap::new();
+    add(w.dir.path(), &mut all);
+    all
+}
+
+/// Folders another program can write down for a package, and wpm never would. Something is in each.
+fn folders_of_wpm(w: &World) -> Vec<PathBuf> {
+    let home = w.home();
+    let mut all = vec![
+        home.clone(),
+        w.dir.path().to_path_buf(),
+        w.apps(),
+        home.join("apps").join("."),
+        home.join("bin"),
+        home.join("cache"),
+        home.join("stage"),
+        home.join("stray"),
+        home.join("bin").join("deep"),
+        // A link in wpm's folder to one that is somebody else's.
+        home.join("shelf"),
+        w.apps().join("other").join("deep"),
+        w.apps().join("no name"),
+        w.apps().join("-x"),
+        w.dir.path().join("door"),
+        w.dir.path().join("door").join("bin"),
+        w.dir.path().join("door").join("apps"),
+        w.dir.path().join("door").join("apps/other/deep"),
+        // Where a link in wpm's folder leads.
+        w.dir.path().join("far"),
+    ];
+    if cfg!(windows) {
+        let text = home.to_string_lossy().into_owned();
+        all.push(text.to_uppercase().into());
+        all.push(text.replace('\\', "/").into());
+        // Windows reads each of these as the folder of wpm, or as `bin` in it.
+        for end in [
+            ".",
+            " ",
+            "::$INDEX_ALLOCATION",
+            r"\bin.",
+            r"\bin::$INDEX_ALLOCATION",
+            r"\apps. ",
+        ] {
+            all.push(format!("{text}{end}").into());
+        }
+    }
+    all
+}
+
+/// With `ada/old` v1 and `ada/other` installed, and a file in every folder of wpm. The folder of `ada/old` is gone.
+fn with_files_everywhere() -> World {
+    let w = World::new();
+    old(&w, "v1", &w.apps());
+    let more = [("a", ""), ("deep/b", "")];
+    w.release("ada/other", "v1", &wpm("other", ""), "other-1.zip", &more);
+    install(&w, &["ada/old", "ada/other"]).unwrap();
+    old(&w, "v2", &w.apps());
+    std::fs::remove_dir_all(w.apps().join("old")).unwrap();
+    for dir in [
+        "bin",
+        "bin/deep",
+        "cache",
+        "stage",
+        "stray",
+        "apps/no name",
+        "apps/-x",
+    ] {
+        std::fs::create_dir_all(w.home().join(dir)).unwrap();
+        std::fs::write(w.home().join(dir).join("keep.txt"), dir).unwrap();
+    }
+    let shelf = w.dir.path().join("shelf");
+    std::fs::create_dir_all(&shelf).unwrap();
+    std::fs::write(shelf.join("keep.txt"), "years of work").unwrap();
+    link_folder(&w.home().join("shelf"), &shelf);
+    link_folder(&w.dir.path().join("door"), &w.home());
+    // The packages can be on another drive.
+    std::fs::rename(w.apps(), w.dir.path().join("far")).unwrap();
+    link_folder(&w.apps(), &w.dir.path().join("far"));
+    w
+}
+
+/// Another program writes this folder down for `ada/old` v1, whose command is there again.
+fn store_folder(w: &World, first: &Installed, folder: &Path) {
+    let mut state = first.clone();
+    let p = state.packages.get_mut("old").unwrap();
+    p.path = folder.to_path_buf();
+    p.config = vec![folder.join("keep.txt")];
+    p.remove_run = Some("goodbye".into());
+    std::fs::write(w.home().join("bin").join(&p.shims[0]), "").unwrap();
+    state.save(&w.home()).unwrap();
+}
+
+/// Runs `f` as the user would, commands and all, and gives back what wpm said.
+fn saying(w: &World, f: impl FnOnce(&Ctx, &mut Installed)) -> String {
+    let said = std::cell::RefCell::new(vec![]);
+    let src = w.source();
+    with(w, &src, None, true, |ctx| {
+        let ctx = Ctx {
+            home: ctx.home.clone(),
+            say: &|m| said.borrow_mut().push(m.to_string()),
+            ..*ctx
+        };
+        f(&ctx, &mut w.state());
+    });
+    said.into_inner().join("\n")
+}
+
+#[test]
+fn removal_does_not_empty_a_stored_folder_that_is_wpms_own() {
+    let w = with_files_everywhere();
+    let first = w.state();
+    for folder in folders_of_wpm(&w) {
+        for purge in [false, true] {
+            store_folder(&w, &first, &folder);
+            let mut before = all_files(&w);
+            let said = saying(&w, |ctx, state| {
+                install::remove(ctx, state, "old", purge).unwrap()
+            });
+            // Its command went, and nothing else.
+            let shim = &first.packages["old"].shims[0];
+            assert!(before.remove(&w.home().join("bin").join(shim)).is_some());
+            assert_eq!(all_files(&w), before, "{}", folder.display());
+            // The user is rid of it, and knows of the folder. Nothing in there is taken for its own later.
+            let state = w.state();
+            assert_eq!(state.packages.keys().collect::<Vec<_>>(), ["other"]);
+            assert!(state.leftovers.is_empty(), "{:?}", state.leftovers);
+            assert!(said.contains("Warning"), "{said}");
+            assert!(said.contains(&folder.display().to_string()), "{said}");
+            assert!(!said.contains("goodbye"), "{said}");
+        }
+    }
+}
+
+#[test]
+fn an_update_does_not_empty_a_stored_folder_that_is_wpms_own() {
+    let w = with_files_everywhere();
+    let first = w.state();
+    let new = w.dir.path().join("far").join("old");
+    for folder in folders_of_wpm(&w) {
+        store_folder(&w, &first, &folder);
+        let mut before = all_files(&w);
+        let said = saying(&w, |ctx, state| {
+            let r = install::plan(ctx, state, &[Repo::parse("ada/old").unwrap()]).unwrap();
+            assert_eq!(r.plans[0].moves_from, None);
+            install::apply(ctx, state, &r.plans[0]).unwrap();
+        });
+        before.insert(new.join("tool"), "v2".into());
+        let mut after = all_files(&w);
+        // Its command is written anew.
+        let shim = w.home().join("bin").join(&first.packages["old"].shims[0]);
+        assert!(before.remove(&shim).is_some() && after.remove(&shim).is_some());
+        assert_eq!(after, before, "{}", folder.display());
+        let state = w.state();
+        assert_eq!(state.packages["old"].path, w.apps().join("old"));
+        assert_eq!(state.packages["old"].tag, "v2");
+        assert!(state.leftovers.is_empty(), "{:?}", state.leftovers);
+        assert!(said.contains("Warning"), "{said}");
+        assert!(said.contains(&folder.display().to_string()), "{said}");
+        std::fs::remove_dir_all(&new).unwrap();
+    }
+}
+
+#[test]
+fn a_stored_folder_that_is_wpms_own_does_not_stand_in_the_way_of_others() {
+    let w = with_files_everywhere();
+    w.release("ada/new", "v1", &wpm("new", ""), "new-1.zip", &[("a", "")]);
+    let first = w.state();
+    for folder in [w.home(), w.apps()] {
+        store_folder(&w, &first, &folder);
+        assert_eq!(planned(&w, &["ada/new"]).unwrap(), 1);
+        assert_eq!(planned(&w, &["ada/new", "ada/old"]).unwrap(), 2);
+        // The version it has can be installed again, as it is not where it is said to be.
+        assert_eq!(planned(&w, &["ada/old@v1"]).unwrap(), 1);
+    }
+}
+
+#[test]
+fn the_folder_wpm_gave_a_package_is_emptied_by_whatever_way_it_is_written() {
+    let w = with_files_everywhere();
+    let (first, dir) = (w.state(), w.apps().join("old"));
+    for home in ["wpm", "door"] {
+        store_folder(
+            &w,
+            &first,
+            &w.dir.path().join(home).join("apps").join("old"),
+        );
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tool"), "v1").unwrap();
+        remove(&w, "old", false).unwrap();
+        assert!(!dir.exists(), "{home}");
+    }
+}
+
+#[test]
+fn a_record_of_what_was_left_in_wpms_own_folder_is_dropped() {
+    let w = with_files_everywhere();
+    let first = w.state();
+    // This one is right, and stays.
+    let right = w.apps().join("gone");
+    std::fs::create_dir_all(&right).unwrap();
+    std::fs::write(right.join("config.toml"), "mine").unwrap();
+    let good = Leftovers {
+        files: vec![right.join("config.toml")],
+        path: right,
+    };
+    for path in folders_of_wpm(&w) {
+        let files = vec![path.join("keep.txt")];
+        // Not every way to write a folder works for a file in it. Such a record goes because the file is not there.
+        let _ = std::fs::write(&files[0], "");
+        let mut state = first.clone();
+        let both = vec![Leftovers { path, files }, good.clone()];
+        state.leftovers.insert("eve/gone".into(), both);
+        state.save(&w.home()).unwrap();
+        remove(&w, "old", true).unwrap();
+        assert_eq!(w.state().leftovers["eve/gone"], std::slice::from_ref(&good));
+    }
+}
+
+#[test]
+fn only_wpm_itself_is_called_wpm() {
+    let w = World::new();
+    for repo in ["eve/tool", "wpmcore/other", "eve/wpm"] {
+        w.release(repo, "v1", &wpm("wpm", ""), "wpm-1.zip", &[("a", "")]);
+        let e = planned(&w, &[repo]).expect_err(repo).to_string();
+        assert!(e.contains("wpmcore/wpm") && e.contains("name"), "{e}");
+    }
+    w.release(
+        "wpmcore/wpm",
+        "v1",
+        &wpm("wpm", ""),
+        "wpm-1.zip",
+        &[("a", "")],
+    );
+    assert_eq!(planned(&w, &["WpmCore/WPM"]).unwrap(), 1);
+    w.release(
+        "eve/tool",
+        "v1",
+        &wpm("wpmx", ""),
+        "wpmx-1.zip",
+        &[("a", "")],
+    );
+    assert_eq!(planned(&w, &["eve/tool"]).unwrap(), 1);
 }
 
 /// A host that vouches for a checksum, right or wrong.

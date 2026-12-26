@@ -64,11 +64,15 @@ pub fn plan(ctx: &Ctx, state: &Installed, wanted: &[Repo]) -> Result<Resolved> {
         resolve(ctx, state, w, &named, &mut vec![], &mut out)?;
     }
     // Roles and commands: only one package can have each.
-    let others: Vec<(&String, &Package, PathBuf)> = state
+    // A folder that is not a package's is never emptied, and nothing has to keep out of it.
+    let others: Vec<(&String, &Package, Option<PathBuf>)> = state
         .packages
         .iter()
         .filter(|(n, _)| !out.plans.iter().any(|q| &q.manifest.name == *n))
-        .map(|(n, p)| (n, p, on_disk(&p.path)))
+        .map(|(n, p)| {
+            let own = is_packages(&ctx.home, &p.path).is_ok();
+            (n, p, own.then(|| on_disk(&p.path)))
+        })
         .collect();
     // Where each goes, and the folder it moves out of.
     let folders: Vec<(PathBuf, Option<PathBuf>)> = out
@@ -89,7 +93,7 @@ pub fn plan(ctx: &Ctx, state: &Installed, wanted: &[Repo]) -> Result<Resolved> {
             if let Some(s) = p.shims.iter().find(|s| other.shims.contains(s)) {
                 bail!("{} and {name} both want the command {s}", p.manifest.name);
             }
-            if overlap(to, there) {
+            if there.as_ref().is_some_and(|there| overlap(to, there)) {
                 bail!(
                     "{} would be installed into the folder of {name} ({})",
                     p.manifest.name,
@@ -194,8 +198,12 @@ fn resolve(
         }
         bail!("{id}: the release has the tag `{shown}`, which cannot be used by wpm. {TAG_RULE}");
     }
-    if let Some((name, p)) = installed.filter(|(_, p)| p.tag == tag) {
-        if p.path.exists() {
+    // The folder it is in. One that cannot be a package's is not looked at any further.
+    let now = installed
+        .map(|(_, p)| &p.path)
+        .filter(|now| is_packages(&ctx.home, now).is_ok());
+    if let Some((name, _)) = installed.filter(|(_, p)| p.tag == tag) {
+        if now.is_some_and(|now| now.exists()) {
             out.current.push(format!("{name} {tag}"));
             return Ok(());
         }
@@ -209,6 +217,9 @@ fn resolve(
     let m = Manifest::parse(&ctx.source.manifest(want, &tag)?)
         .with_context(|| format!("{id}@{tag}"))?;
     let name = &m.name;
+    if name == "wpm" && id != OWN_REPO {
+        bail!("{id} calls itself wpm, and that name belongs to {OWN_REPO} alone");
+    }
     match (installed, state.packages.get(name)) {
         (Some((old, _)), _) if old != name => bail!("{id} is installed as {old} and now calls itself {name}. Remove {old} first: wpm remove {old}"),
         (None, Some(other)) => bail!("a package called {name} is installed already, from {}", other.repo),
@@ -240,7 +251,6 @@ fn resolve(
         );
     }
     let path = package_dir(&ctx.home, name)?;
-    let now = installed.map(|(_, p)| &p.path);
     let moves_from = now
         .filter(|now| !same(&on_disk(now), &on_disk(&path)))
         .cloned();
@@ -259,7 +269,7 @@ fn resolve(
         .into_iter()
         .flatten()
         .filter(|l| same(&l.path, &path))
-        .flat_map(credible)
+        .flat_map(|l| credible(&ctx.home, l))
         .collect();
     let own = now.is_some() && moves_from.is_none();
     if !own && path.is_dir() && !only(&path, &left) {
@@ -311,10 +321,33 @@ pub fn package_dir(home: &Path, name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Whether a folder that was written down can be a package's: what can be emptied, and hold what a package left.
+/// The list of what is installed is a file anyone can write to, and its folders lead to where wpm deletes.
+pub fn is_packages(home: &Path, folder: &Path) -> Result<()> {
+    paths::install_dir(&folder.to_string_lossy())?;
+    let home = std::path::absolute(home)?;
+    let apps = home.join("apps");
+    let real = (on_disk(folder), on_disk(&home), on_disk(&apps));
+    // As it is written, and once more as the disk has it: a folder can have several names.
+    for (folder, home, apps) in [(folder.to_path_buf(), home, apps), real] {
+        if within(&home, &folder) || within(&apps, &folder) {
+            bail!("it is wpm's own folder, or holds it");
+        }
+        // In it, wpm gives packages `apps\<name>` and nothing else. A longer path is no name.
+        if let Ok(name) = Path::new(&plain(&folder)).strip_prefix(plain(&apps)) {
+            manifest::package_name(&name.to_string_lossy())
+                .context("it is in wpm's own folder, and not where a package goes")?;
+        } else if within(&folder, &home) {
+            bail!("it is in wpm's own folder, and not where a package goes");
+        }
+    }
+    Ok(())
+}
+
 /// A path without links and short names such as `PROGRA~1`, as far as it exists.
 fn on_disk(path: &Path) -> PathBuf {
     // Only looking at a path on a network connects to it. Nobody gets to have that done by writing one down.
-    if paths::install_dir(&path.to_string_lossy()).is_err() {
+    if paths::is_remote(&path.to_string_lossy()) {
         return path.to_path_buf();
     }
     let full = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
@@ -390,7 +423,7 @@ fn apply_within(ctx: &Ctx, state: &mut Installed, plan: &Plan, most_unpacked: u6
         // It moves to another folder. What stays in this one is still its own, should it come back.
         // Looked up now, as the new folder can be inside the old one.
         if plan.moves_from.is_some() {
-            write_down_left(state, &old);
+            write_down_left(&ctx.home, state, &old);
         }
     }
     (ctx.say)(&format!(
@@ -432,7 +465,7 @@ fn apply_within(ctx: &Ctx, state: &mut Installed, plan: &Plan, most_unpacked: u6
     );
     // What it left behind in this folder before is part of it again.
     forget_left(state, &plan.repo.id(), &plan.path);
-    forget_gone(state);
+    forget_gone(&ctx.home, state);
     state.save(&ctx.home)?;
 
     if let Some(c) = &m.install.run {
@@ -453,8 +486,8 @@ fn apply_within(ctx: &Ctx, state: &mut Installed, plan: &Plan, most_unpacked: u6
 }
 
 /// Whether purging a package deletes this settings file of it: only when it is in the package's own folder.
-pub fn purged(p: &Package, file: &Path) -> bool {
-    belongs(file, &p.path)
+pub fn purged(home: &Path, p: &Package, file: &Path) -> bool {
+    is_packages(home, &p.path).is_ok() && belongs(file, &p.path)
 }
 
 /// Takes a package off the computer. The user's settings stay unless `purge` says otherwise,
@@ -472,9 +505,10 @@ pub fn remove(ctx: &Ctx, state: &mut Installed, name: &str, purge: bool) -> Resu
         );
     }
     retire(ctx, name, &p, if purge { &[] } else { &p.config })?;
-    if purge {
+    // With a folder that cannot be right, the files said to be in it are not worth a word either.
+    if purge && is_packages(&ctx.home, &p.path).is_ok() {
         // Those in the folder went with it. No other path is deleted: the package chose it, not the user.
-        for c in p.config.iter().filter(|c| !purged(&p, c)) {
+        for c in p.config.iter().filter(|c| !purged(&ctx.home, &p, c)) {
             (ctx.say)(&format!(
                 "Not deleted, because it is outside the folder of {name}: {}. Delete it yourself if you do not need it.",
                 c.display()
@@ -485,15 +519,19 @@ pub fn remove(ctx: &Ctx, state: &mut Installed, name: &str, purge: bool) -> Resu
     if purge {
         forget_left(state, &p.repo, &p.path);
     } else {
-        write_down_left(state, &p);
+        write_down_left(&ctx.home, state, &p);
     }
-    forget_gone(state);
+    forget_gone(&ctx.home, state);
     state.save(&ctx.home)
 }
 
 /// Writes down which files are still in the folder of a package that has gone from it.
-fn write_down_left(state: &mut Installed, p: &Package) {
+fn write_down_left(home: &Path, state: &mut Installed, p: &Package) {
     forget_left(state, &p.repo, &p.path);
+    // `forget_gone` would drop it again. Until then, all of a folder that is not the package's would be gone through.
+    if is_packages(home, &p.path).is_err() {
+        return;
+    }
     let mut files = vec![];
     // A folder that cannot be read is not written down, and then it is not taken for the package's own later.
     if p.path.is_dir() && list(&p.path, &mut files).is_ok() {
@@ -510,8 +548,8 @@ fn forget_left(state: &mut Installed, repo: &str, folder: &Path) {
 }
 
 /// The files of a record that can be right: in the folder it names, and that a folder a package can have.
-fn credible(l: &Leftovers) -> Vec<PathBuf> {
-    if paths::install_dir(&l.path.to_string_lossy()).is_err() {
+fn credible(home: &Path, l: &Leftovers) -> Vec<PathBuf> {
+    if is_packages(home, &l.path).is_err() {
         return vec![];
     }
     let files = l.files.iter().filter(|f| belongs(f, &l.path));
@@ -519,10 +557,10 @@ fn credible(l: &Leftovers) -> Vec<PathBuf> {
 }
 
 /// Drops from the record what the user has removed since. A file that turns up there later is not wpm's.
-fn forget_gone(state: &mut Installed) {
+fn forget_gone(home: &Path, state: &mut Installed) {
     state.leftovers.retain(|_, folders| {
         folders.retain_mut(|l| {
-            l.files = credible(l);
+            l.files = credible(home, l);
             l.files.retain(|f| f.symlink_metadata().is_ok());
             !l.files.is_empty()
         });
@@ -545,10 +583,16 @@ fn list(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
 
 /// Stops a package and takes its files away, except those in `keep`.
 fn retire(ctx: &Ctx, name: &str, p: &Package, keep: &[PathBuf]) -> Result<()> {
-    // The list of what is installed is a file anyone can write to. It does not get to name a folder to empty.
-    paths::install_dir(&p.path.to_string_lossy())
-        .with_context(|| format!("the folder written down for {name} cannot be right"))?;
-    if let Some(c) = p.remove_run.as_ref().filter(|_| p.path.is_dir()) {
+    // Checked now, right before anything is deleted, and not only when the plan was made.
+    let own = is_packages(&ctx.home, &p.path);
+    if let Err(e) = &own {
+        (ctx.say)(&format!(
+            "Warning: {} is written down as the folder of {name}, and cannot be: {e:#}. It is not touched. If files of {name} are left somewhere, delete them yourself.",
+            p.path.display()
+        ));
+    }
+    let there = own.is_ok() && p.path.is_dir();
+    if let Some(c) = p.remove_run.as_ref().filter(|_| there) {
         (ctx.say)(&format!("Running {c}"));
         // A package that cannot say goodbye is removed all the same.
         match command(ctx, c, &p.path, true) {
@@ -571,7 +615,7 @@ fn retire(ctx: &Ctx, name: &str, p: &Package, keep: &[PathBuf]) -> Result<()> {
             ));
         }
     }
-    if p.path.is_dir()
+    if there
         && wipe(&p.path, keep).with_context(|| {
             format!(
                 "cannot remove the files of {name} in {}. Is it still running?",

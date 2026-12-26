@@ -67,7 +67,7 @@ files = ["%LOCALAPPDATA%\\Sample\\config.toml"]
 
 | Key | Meaning |
 |---|---|
-| `name` | What `wpm remove` and `wpm list` call it, and the name of its folder. 1 to 64 lowercase letters, digits, `-`, `_` and `.`, beginning with a letter or digit. It cannot end in a dot or be a device name of Windows such as `nul`. |
+| `name` | What `wpm remove` and `wpm list` call it, and the name of its folder. 1 to 64 lowercase letters, digits, `-`, `_` and `.`, beginning with a letter or digit. It cannot end in a dot or be a device name of Windows such as `nul`, and only wpm itself is called `wpm`. |
 | `description` | One line. |
 | `windows` | The oldest build of Windows it works on. On an older one wpm refuses to install it. |
 | `provides` | Roles only one installed package can fill. Two packages that are both a `taskbar` cannot be installed together. |
