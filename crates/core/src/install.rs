@@ -22,7 +22,7 @@ pub struct Ctx<'a> {
     pub build: Option<u32>,
     /// Whether the commands of packages are run.
     pub run: bool,
-    /// Tells the user what is going on.
+    /// Tells the user what is going on. The text holds words of packages as they are: clean it before showing it.
     pub say: &'a dyn Fn(&str),
 }
 

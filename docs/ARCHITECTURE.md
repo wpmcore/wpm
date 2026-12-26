@@ -26,7 +26,7 @@ wpm/
 
 | Crate | Kind | Job | May depend on |
 |---|---|---|---|
-| `wpm-manifest` | library | Parse and check `.wpm`; `Repo`; `%VAR%` expansion; the rules for install folders and paths inside a package. No network, no writes. | `anyhow`, `serde`, `toml` |
+| `wpm-manifest` | library | Parse and check `.wpm`; `Repo`; `%VAR%` expansion; the rules for install folders and paths inside a package; making text from outside safe to show. No network, no writes. | `anyhow`, `serde`, `toml` |
 | `wpm-core` | library | The `Source` trait, GitHub, `installed.toml`, `plan` / `apply` / `remove`. | `wpm-manifest` |
 | `wpm-cli` | binary `wpm` | Arguments, the printed plan, the question, exit codes. No logic of its own. | `wpm-core` |
 | `wpm-index` | binary | Planned. Finds repositories with the `wpm-package` topic, reads each `.wpm` and latest release, writes `index.json`. Runs in a scheduled GitHub Action. | `wpm-manifest` |
@@ -49,7 +49,8 @@ wpm-cli ──▶ wpm-core ──▶ wpm-manifest ◀── wpm-index
   the file system at build time goes into it.
 - Code that touches the disk or the network belongs in `wpm-core`, never in `wpm-cli`.
 - Tests of a whole install run live in `crates/core/tests` and use the local `Folder` source,
-  never GitHub.
+  never GitHub. Tests of what the program prints run the real `wpm` and live in `crates/cli/tests`.
+- `wpm-cli` writes to the terminal through its `out` module only, which cleans every line.
 - A new crate is added when a new program or a new target needs it, not to split a file.
 
 ## The flow of an install

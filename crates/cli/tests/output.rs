@@ -1,0 +1,109 @@
+//! What the program writes to the terminal when the text it was given is made to deceive.
+//! Runs the real `wpm` against a folder of packages, in a temporary folder.
+use std::path::PathBuf;
+use std::process::Command;
+
+/// Ends a tag. Windows does not allow ESC in the name of a folder, but does allow what turns the direction.
+const BAD: &str = if cfg!(windows) {
+    "\u{202e}"
+} else {
+    "\u{202e}\x1b[2K\r"
+};
+
+struct World {
+    dir: tempfile::TempDir,
+}
+
+impl World {
+    /// With one package, `eve/trap`. Its `.wpm` is clean; its newest tag is this one.
+    fn new(tag: &str) -> World {
+        let w = World {
+            dir: tempfile::tempdir().unwrap(),
+        };
+        let release = w.path("source/eve/trap").join(tag);
+        std::fs::create_dir_all(&release).unwrap();
+        let text = "name = \"trap\"\ndescription = \"شريط 🚀\"\n[install]\nasset = \"trap-{tag}.txt\"\npath = \"%APPS%/trap\"\n";
+        std::fs::write(release.join(".wpm"), text).unwrap();
+        std::fs::write(release.join(format!("trap-{tag}.txt")), "x").unwrap();
+        w
+    }
+    fn path(&self, inside: &str) -> PathBuf {
+        self.dir.path().join(inside)
+    }
+    /// Everything `wpm` wrote, on both ways out. Nothing in it steers the terminal but the ends of lines.
+    fn wpm(&self, args: &[&str]) -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_wpm"))
+            .args(args)
+            .env("WPM_SOURCE", self.path("source"))
+            .env("WPM_HOME", self.path("home"))
+            .env("APPS", self.path("apps"))
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap() + &String::from_utf8(out.stderr).unwrap();
+        for line in text.lines() {
+            assert!(!line.contains(steers), "{args:?}: {line:?}");
+        }
+        text
+    }
+}
+
+/// Said here once more, so that the tests do not lean on the function they are about.
+fn steers(c: char) -> bool {
+    c.is_control() || c == '\u{202e}'
+}
+
+#[test]
+fn a_tag_and_an_asset_name_cannot_steer_the_terminal() {
+    let w = World::new(&format!("v1{BAD}"));
+    // The plan, the lines of the work, and everything that shows it again later.
+    let plan = w.wpm(&["info", "eve/trap"]);
+    assert!(plan.contains("trap v1\u{fffd}"), "{plan}");
+    assert!(plan.contains("trap-v1\u{fffd}"), "{plan}");
+    assert!(plan.contains("شريط 🚀"), "{plan}");
+    let done = w.wpm(&["install", "eve/trap", "--yes"]);
+    assert!(done.contains("Downloading trap-v1\u{fffd}"), "{done}");
+    assert!(done.contains("Done."), "{done}");
+    for args in [
+        &["install", "eve/trap", "--yes"][..],
+        &["list"],
+        &["info", "trap"],
+        &["remove", "trap", "--yes"],
+    ] {
+        let text = w.wpm(args);
+        assert!(text.contains("v1\u{fffd}"), "{args:?}: {text}");
+    }
+}
+
+#[test]
+fn an_error_cannot_steer_the_terminal() {
+    let w = World::new("v1");
+    // There is no such release, and the message says so by name.
+    let tag = "v2\x1b[2K\rerror: nothing\nDone.\u{202e}";
+    std::fs::write(w.path("source/eve/trap/latest"), tag).unwrap();
+    let e = w.wpm(&["install", "eve/trap", "--yes"]);
+    assert!(
+        e.contains("v2\u{fffd}[2K\u{fffd}error: nothing\u{fffd}Done."),
+        "{e}"
+    );
+    assert_eq!(e.lines().count(), 1, "{e}");
+}
+
+#[test]
+fn what_is_written_down_cannot_steer_the_terminal() {
+    let w = World::new("v1");
+    w.wpm(&["install", "eve/trap", "--yes"]);
+    // Another program changes installed.toml.
+    let file = w.path("home/installed.toml");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let bad = r#"description = "x\u001b[2K\ny"
+remove_run = "bye\u001b[1A""#;
+    let text = text.replace("description = \"شريط 🚀\"", bad);
+    assert!(text.contains("bye"), "{text}");
+    std::fs::write(&file, text).unwrap();
+    let info = w.wpm(&["info", "trap"]);
+    assert!(info.contains("x\u{fffd}[2K\u{fffd}y"), "{info}");
+    let gone = w.wpm(&["remove", "trap", "--yes"]);
+    assert!(gone.contains("runs       bye\u{fffd}[1A"), "{gone}");
+    // The line that comes from the library.
+    assert!(gone.contains("Running bye\u{fffd}[1A"), "{gone}");
+}

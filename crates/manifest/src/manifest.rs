@@ -1,6 +1,6 @@
 //! The `.wpm` file: what a package is and how it is installed.
-use crate::paths;
-use anyhow::{bail, Context, Result};
+use crate::{paths, text};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 
 /// The name of the file at the root of a repository that makes it a package.
@@ -68,12 +68,15 @@ pub struct Config {
 
 impl Manifest {
     pub fn parse(text: &str) -> Result<Manifest> {
-        let m: Manifest = toml::from_str(text).context("the .wpm file cannot be read")?;
+        let m: Manifest = toml::from_str(text)
+            .map_err(|e| toml_error(text, &e))
+            .context("the .wpm file cannot be read")?;
         m.check()?;
         Ok(m)
     }
 
     fn check(&self) -> Result<()> {
+        self.check_characters()?;
         name(&self.name)?;
         for p in &self.provides {
             name(p).with_context(|| format!("provides `{p}`"))?;
@@ -108,6 +111,55 @@ impl Manifest {
         Ok(())
     }
 
+    /// No text in the file holds a character that could change how the plan looks on the screen.
+    fn check_characters(&self) -> Result<()> {
+        // Taken apart in full, so that a new key does not compile until it is in the list below.
+        let Manifest {
+            name,
+            description,
+            windows,
+            provides,
+            depends,
+            install,
+            remove,
+            config,
+        } = self;
+        let Install {
+            asset,
+            path,
+            strip: _,
+            bin,
+            run,
+            start,
+        } = install;
+        let Remove { run: goodbye } = remove;
+        let Config { files } = config;
+        let one = std::slice::from_ref::<String>;
+        for (key, values) in [
+            ("name", one(name)),
+            ("description", one(description)),
+            ("windows", windows.as_slice()),
+            ("provides", provides),
+            ("depends", depends),
+            ("install.asset", one(asset)),
+            ("install.path", one(path)),
+            ("install.bin", bin),
+            ("install.run", run.as_slice()),
+            ("install.start", start.as_slice()),
+            ("remove.run", goodbye.as_slice()),
+            ("config.files", files),
+        ] {
+            let mut characters = values.iter().flat_map(|v| v.chars());
+            if let Some(c) = characters.find(|c| text::is_control(*c)) {
+                bail!(
+                    "{key} holds a control character (U+{:04X}), and only plain text is allowed",
+                    u32::from(c)
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// The oldest build of Windows it runs on, if it says.
     pub fn min_build(&self) -> Result<Option<u32>> {
         let Some(w) = &self.windows else {
@@ -126,6 +178,23 @@ impl Manifest {
             .asset
             .replace("{version}", tag.strip_prefix('v').unwrap_or(tag))
             .replace("{tag}", tag)
+    }
+}
+
+/// What is wrong with a TOML file, in one line. The error's own text spreads over several and quotes the
+/// file, which may be made to look like something else.
+pub fn toml_error(text: &str, e: &toml::de::Error) -> anyhow::Error {
+    // The library puts what it expected on a line of its own.
+    let what = e.message().trim_end().replace("\nexpected ", ", expected ");
+    match e.span() {
+        Some(at) => {
+            let before = text.bytes().take(at.start);
+            anyhow!(
+                "line {}: {what}",
+                before.filter(|b| *b == b'\n').count() + 1
+            )
+        }
+        None => anyhow!("{what}"),
     }
 }
 
@@ -328,6 +397,64 @@ files = ["%LOCALAPPDATA%\\Sample\\config.toml"]
         bad("provides = [\"taskbar\"]", "provides = [\"Task Bar\"]");
         // A word nobody knows is a typo, and a typo in this file should not pass quietly.
         bad("description", "descripton");
+    }
+
+    #[test]
+    fn a_control_character_is_refused_and_its_key_named() {
+        let refused = |change: &str, with: &str, key: &str| {
+            assert!(SAMPLE.contains(change), "{change}");
+            let Err(e) = Manifest::parse(&SAMPLE.replace(change, with)) else {
+                panic!("{key} was accepted")
+            };
+            let e = format!("{e:#}");
+            assert!(e.contains(key) && e.contains("control character"), "{e}");
+            assert!(!e.chars().any(crate::text::is_control), "{e:?}");
+        };
+        // The two that matter most: a line of the plan taken away, and one added.
+        let esc = r#"description = "A taskbar\u001b[2K""#;
+        refused(r#"description = "A taskbar""#, esc, "description");
+        let newline = r#"run = "sample.exe\n  starts     nothing"
+start = "sample.exe""#;
+        refused(r#"start = "sample.exe""#, newline, "install.run");
+        // The mark for Arabic letters turns the direction too.
+        let mark = r#"description = "A taskbar\u061c""#;
+        refused(r#"description = "A taskbar""#, mark, "description");
+        // And every other key that holds text.
+        for (key, change) in [
+            ("name", "\"sample\""),
+            ("windows", "\">=26100\""),
+            ("provides", "\"taskbar\""),
+            ("install.asset", "\"Sample-{version}-x64.zip\""),
+            ("install.path", "\"%LOCALAPPDATA%\\\\Programs\\\\Sample\""),
+            ("install.bin", "[\"sample.exe\"]"),
+            ("install.start", "start = \"sample.exe\""),
+            ("remove.run", "\"sample.exe --quit\""),
+            (
+                "config.files",
+                "\"%LOCALAPPDATA%\\\\Sample\\\\config.toml\"",
+            ),
+        ] {
+            let with = match change.rfind('"') {
+                Some(end) => format!("{}\\u202e{}", &change[..end], &change[end..]),
+                None => panic!("{change}"),
+            };
+            refused(change, &with, key);
+        }
+        let depends = "provides = [\"taskbar\"]\ndepends = [\"a/b\\u0007\"]";
+        refused("provides = [\"taskbar\"]", depends, "depends");
+    }
+
+    #[test]
+    fn an_unreadable_file_is_explained_in_one_line() {
+        for (text, line) in [
+            ("name = \"x\"\nnot toml", "line 2"),
+            ("name = \"x\"\nbroken = \"open", "line 2"),
+            ("name = 3", "line 1"),
+            ("\n\ndescripton = \"x\"", "line 3"),
+        ] {
+            let e = format!("{:#}", Manifest::parse(text).unwrap_err());
+            assert!(e.contains(line) && !e.contains('\n'), "{e}");
+        }
     }
 
     #[test]

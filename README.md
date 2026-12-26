@@ -80,7 +80,8 @@ files = ["%LOCALAPPDATA%\\Sample\\config.toml"]
 | `config.files` | The user's own settings. Each must be a full path without `..`. They stay through updates and removal. `--purge` deletes the ones inside `install.path`; it leaves any other where it is and names it, so that you can delete it yourself. |
 
 Commands run in the folder of the package, and a program that is in that folder is the one that runs. A word
-nobody knows in the file is an error, so that a typo does not pass quietly.
+nobody knows in the file is an error, so that a typo does not pass quietly. So is a control character in any
+text of the file (a line break, a tab, an escape code, a mark that turns the direction of writing).
 
 ### Trying a package before releasing it
 

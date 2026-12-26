@@ -1,5 +1,6 @@
 //! What is installed. One file in wpm's folder; everything `remove` and `update` need is in it,
 //! so that they work without asking GitHub.
+use crate::manifest::toml_error;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -60,6 +61,7 @@ impl Installed {
         let f = Self::file(home);
         match std::fs::read_to_string(&f) {
             Ok(t) => toml::from_str(&t)
+                .map_err(|e| toml_error(&t, &e))
                 .with_context(|| format!("{} is damaged; nothing was changed", f.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Installed::default()),
             Err(e) => Err(e).with_context(|| format!("cannot read {}", f.display())),

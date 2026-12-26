@@ -4,3 +4,4 @@
 //! packages through this crate, so it must build everywhere, the browser included.
 pub mod manifest;
 pub mod paths;
+pub mod text;
