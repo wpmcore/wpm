@@ -1,9 +1,11 @@
 //! Packages on GitHub: releases for the versions, the repository for the `.wpm` file.
+use crate::limits::{self, LARGEST_ANSWER, LARGEST_MANIFEST, MOST_REDIRECTS};
 use crate::manifest::{Repo, FILE};
 use crate::paths::TOKEN_VARIABLES;
-use crate::source::{Asset, Found, Source};
+use crate::source::{save, Asset, Found, Source};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
+use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,7 +15,6 @@ pub const TOPIC: &str = "wpm-package";
 
 /// The one place the token is sent to.
 const API: &str = "https://api.github.com/";
-const MOST_REDIRECTS: u32 = 5;
 
 pub struct GitHub {
     /// Does not follow redirects; `follow` does.
@@ -127,6 +128,12 @@ fn explain(
     }
 }
 
+/// Reads an answer. `what` names it in an error.
+fn json<T: serde::de::DeserializeOwned>(from: impl Read, what: &str) -> Result<T> {
+    let text = limits::read(from, LARGEST_ANSWER, what)?;
+    serde_json::from_slice(&text).with_context(|| format!("{what} cannot be read"))
+}
+
 impl GitHub {
     pub fn new(token: Option<String>) -> Result<GitHub> {
         // The certificates of the system, so that it works behind a company's proxy too.
@@ -186,9 +193,10 @@ impl GitHub {
                 ),
             ),
         };
-        self.get(&url, &what)?
-            .into_json()
-            .context("GitHub's answer about the release cannot be read")
+        json(
+            self.get(&url, &what)?.into_reader(),
+            "GitHub's answer about the release",
+        )
     }
 }
 
@@ -219,20 +227,19 @@ impl Source for GitHub {
             "{}/{} is not a wpm package: it has no {FILE} file at {tag}",
             repo.owner, repo.name
         );
-        self.get(&url, &what)?
-            .into_string()
-            .context("the .wpm file cannot be read")
+        let text = limits::read(
+            self.get(&url, &what)?.into_reader(),
+            LARGEST_MANIFEST,
+            &format!("the {FILE} file of {}/{}@{tag}", repo.owner, repo.name),
+        )?;
+        Ok(String::from_utf8_lossy(&text).into_owned())
     }
     fn download(&self, asset: &Asset, to: &Path) -> Result<()> {
         let r = self.get(
             &asset.url,
             &format!("{} is gone from the release", asset.name),
         )?;
-        let mut file =
-            std::fs::File::create(to).with_context(|| format!("cannot write {}", to.display()))?;
-        std::io::copy(&mut r.into_reader(), &mut file)
-            .with_context(|| format!("the download of {} broke off", asset.name))?;
-        Ok(())
+        save(r.into_reader(), asset, to)
     }
     fn search(&self, words: &str) -> Result<Vec<Found>> {
         let q: String = format!("{words} topic:{TOPIC}")
@@ -248,10 +255,11 @@ impl Source for GitHub {
             .collect();
         let url =
             format!("https://api.github.com/search/repositories?q={q}&sort=stars&per_page=30");
-        let s: Search = self
-            .get(&url, "GitHub's search is not there")?
-            .into_json()
-            .context("GitHub's answer to the search cannot be read")?;
+        let s: Search = json(
+            self.get(&url, "GitHub's search is not there")?
+                .into_reader(),
+            "GitHub's answer to the search",
+        )?;
         Ok(s.items
             .into_iter()
             .map(|i| Found {
@@ -380,6 +388,18 @@ mod tests {
             assert!(!text.contains("sec") && !text.contains("ret"), "{text}");
             assert!(text.contains("GITHUB_TOKEN"), "{text}");
         }
+    }
+
+    #[test]
+    fn an_answer_of_github_has_a_limit() {
+        let answer = |length: u64| {
+            let text = &b"{\"items\":[]}"[..];
+            let padding = std::io::repeat(b' ').take(length - text.len() as u64);
+            json::<Search>(padding.chain(text), "the answer")
+        };
+        assert!(answer(LARGEST_ANSWER).is_ok());
+        let e = answer(LARGEST_ANSWER + 1).err().expect("it was read");
+        assert_eq!(e.to_string(), "the answer is larger than 8 MiB");
     }
 
     /// Answers every request on this computer the same way, and passes on what was asked.

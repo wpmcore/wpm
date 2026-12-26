@@ -1,7 +1,9 @@
 //! Whole runs against a folder of packages: no network, a made-up computer in a temporary folder.
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use wpm_core::github::GitHub;
 use wpm_core::install::{self, Ctx, Resolved};
+use wpm_core::limits::{LARGEST_MANIFEST, MOST_DEPENDENCIES, MOST_DOWNLOADED, MOST_ENTRIES};
 use wpm_core::manifest::Repo;
 use wpm_core::source::{Asset, Folder, Found, Source};
 use wpm_core::state::{Installed, Leftovers};
@@ -882,4 +884,278 @@ fn a_setup_that_fails_leaves_something_that_can_be_removed() {
         install::remove(ctx, &mut state, "tool", false).unwrap();
         assert!(!w.apps().join("tool").exists());
     });
+}
+
+/// Version 1 of a package is installed from a folder. This is version 2: GitHub says how large its file is, and
+/// a server sends what it likes.
+struct Served {
+    folder: Folder,
+    url: String,
+    declared: u64,
+}
+
+impl Source for Served {
+    fn latest(&self, repo: &Repo) -> anyhow::Result<String> {
+        self.folder.latest(repo)
+    }
+    fn assets(&self, repo: &Repo, tag: &str) -> anyhow::Result<Vec<Asset>> {
+        let mut all = self.folder.assets(repo, tag)?;
+        for a in &mut all {
+            (a.url, a.size) = (self.url.clone(), self.declared);
+        }
+        Ok(all)
+    }
+    fn manifest(&self, repo: &Repo, tag: &str) -> anyhow::Result<String> {
+        self.folder.manifest(repo, tag)
+    }
+    fn download(&self, asset: &Asset, to: &Path) -> anyhow::Result<()> {
+        GitHub::new(None)?.download(asset, to)
+    }
+    fn search(&self, _: &str) -> anyhow::Result<Vec<Found>> {
+        unreachable!()
+    }
+}
+
+/// Answers one request with this, `times` over. Says afterwards whether all of it was taken.
+fn serve(body: Vec<u8>, times: usize) -> (String, std::thread::JoinHandle<bool>) {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/file", l.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let (mut head, mut byte) = (vec![], [0]);
+        while !head.ends_with(b"\r\n\r\n") && std::io::Read::read(&mut s, &mut byte).unwrap() == 1 {
+            head.push(byte[0]);
+        }
+        s.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        (0..times).all(|_| s.write_all(&body).is_ok())
+    });
+    (url, server)
+}
+
+/// A world with version 1 of ada/sample installed and version 2 released.
+fn before_an_update(wpm_of_2: &str) -> World {
+    let w = World::new();
+    let one = wpm("sample", "");
+    w.release(
+        "ada/sample",
+        "v1.0.0",
+        &one,
+        "sample-1.0.0.zip",
+        &[("tool", "one")],
+    );
+    install(&w, &["ada/sample"]).unwrap();
+    w.release(
+        "ada/sample",
+        "v2.0.0",
+        wpm_of_2,
+        "sample-2.0.0.zip",
+        &[("tool", "two")],
+    );
+    w
+}
+
+/// The update to version 2 fails with an error that says this. Version 1 is as it was, and nothing lies around.
+fn refused(w: &World, source: &dyn Source, words: &str) {
+    let r = with(w, source, None, false, |ctx| {
+        let mut state = w.state();
+        let r = install::plan(ctx, &state, &[Repo::parse("ada/sample").unwrap()])?;
+        r.plans
+            .iter()
+            .try_for_each(|p| install::apply(ctx, &mut state, p))
+    });
+    let e = format!("{:#}", r.expect_err("it was installed"));
+    assert!(e.contains(words), "{e}");
+    assert_eq!(read(w.apps().join("sample/tool")), "one");
+    assert_eq!(w.state().packages["sample"].tag, "v1.0.0");
+    for dir in ["stage", "cache"] {
+        let left = std::fs::read_dir(w.home().join(dir)).unwrap().count();
+        assert_eq!(left, 0, "something is left in {dir}");
+    }
+}
+
+/// The bytes of version 2.
+fn file_of_2(w: &World) -> Vec<u8> {
+    std::fs::read(
+        w.dir
+            .path()
+            .join("source/ada/sample/v2.0.0/sample-2.0.0.zip"),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_download_that_does_not_end_is_stopped() {
+    let w = before_an_update(&wpm("sample", ""));
+    let (url, server) = serve(vec![0; 1 << 20], 64);
+    let source = Served {
+        folder: w.source(),
+        url,
+        declared: 5000,
+    };
+    refused(&w, &source, "more than the 5000 bytes");
+    assert!(!server.join().unwrap(), "all of it was taken");
+}
+
+#[test]
+fn a_file_of_another_size_than_the_release_says_is_refused() {
+    let w = before_an_update(&wpm("sample", ""));
+    let file = file_of_2(&w);
+    let length = file.len() as u64;
+    for (declared, words) in [
+        (length - 1, format!("more than the {} bytes", length - 1)),
+        (length + 1, format!("{length} of the {} bytes", length + 1)),
+    ] {
+        let source = Served {
+            folder: w.source(),
+            url: serve(file.clone(), 1).0,
+            declared,
+        };
+        refused(&w, &source, &words);
+    }
+    // With the right size it is what it always was.
+    let source = Served {
+        folder: w.source(),
+        url: serve(file, 1).0,
+        declared: length,
+    };
+    with(&w, &source, None, false, |ctx| {
+        let mut state = w.state();
+        let r = install::plan(ctx, &state, &[Repo::parse("ada/sample").unwrap()]).unwrap();
+        install::apply(ctx, &mut state, &r.plans[0]).unwrap();
+    });
+    assert_eq!(read(w.apps().join("sample/tool")), "two");
+}
+
+#[test]
+fn a_file_that_is_too_large_is_not_even_planned() {
+    let w = before_an_update(&wpm("sample", ""));
+    let plan = |declared| {
+        let source = Served {
+            folder: w.source(),
+            url: "http://127.0.0.1:9/".into(),
+            declared,
+        };
+        with(&w, &source, None, false, |ctx| {
+            install::plan(ctx, &w.state(), &[Repo::parse("ada/sample").unwrap()]).map(|_| ())
+        })
+    };
+    plan(MOST_DOWNLOADED).unwrap();
+    let e = plan(MOST_DOWNLOADED + 1).expect_err("it was planned");
+    assert!(e.to_string().contains("sample-2.0.0.zip"), "{e}");
+    assert!(e.to_string().contains("1 GiB"), "{e}");
+}
+
+#[test]
+fn a_zip_with_too_many_entries_changes_nothing() {
+    // The first folder is left out, so that nothing of the many would be written even without a limit.
+    let two = wpm("sample", "").replace("[install]\n", "[install]\nstrip = 1\n");
+    let w = before_an_update(&two);
+    let mut z = zip::ZipWriter::new(std::io::Cursor::new(file_of_2(&w)));
+    for n in 0..=MOST_ENTRIES {
+        z.add_directory(format!("{n}/"), zip::write::SimpleFileOptions::default())
+            .unwrap();
+    }
+    let zip = z.finish().unwrap().into_inner();
+    let to = w
+        .dir
+        .path()
+        .join("source/ada/sample/v2.0.0/sample-2.0.0.zip");
+    std::fs::write(to, zip).unwrap();
+    refused(&w, &w.source(), "100000 entries");
+}
+
+#[test]
+fn a_broken_zip_leaves_nothing_lying_around() {
+    let w = before_an_update(&wpm("sample", ""));
+    let to = w
+        .dir
+        .path()
+        .join("source/ada/sample/v2.0.0/sample-2.0.0.zip");
+    std::fs::write(to, "not a zip").unwrap();
+    refused(&w, &w.source(), "cannot unpack");
+}
+
+#[test]
+fn a_wpm_file_that_is_too_large_is_refused() {
+    let padded = |length: u64| {
+        let text = wpm("sample", "");
+        let more = length as usize - text.len() - 1;
+        format!("{text}#{}", "x".repeat(more))
+    };
+    let w = before_an_update(&padded(LARGEST_MANIFEST + 1));
+    refused(&w, &w.source(), "64 KiB");
+    let w = before_an_update(&padded(LARGEST_MANIFEST));
+    install(&w, &["ada/sample"]).unwrap();
+}
+
+/// Releases ada/`name`, which needs these.
+fn needing(w: &World, name: &str, tag: &str, needs: &[String]) {
+    let more = format!("depends = {needs:?}");
+    let asset = format!("{name}-{}.zip", tag.trim_start_matches('v'));
+    let repo = format!("ada/{name}");
+    w.release(&repo, tag, &wpm(name, &more), &asset, &[("tool", tag)]);
+}
+
+/// How many packages the plan for these has.
+fn planned(w: &World, what: &[&str]) -> anyhow::Result<usize> {
+    let src = w.source();
+    let wanted: Vec<Repo> = what.iter().map(|s| Repo::parse(s).unwrap()).collect();
+    with(w, &src, None, false, |ctx| {
+        Ok(install::plan(ctx, &w.state(), &wanted)?.plans.len())
+    })
+}
+
+#[test]
+fn packages_that_need_too_many_others_are_refused() {
+    let w = World::new();
+    // Each of these needs the next; the last needs nothing.
+    let last = MOST_DEPENDENCIES + 1;
+    for n in 1..=last {
+        let next: Vec<String> = (n < last)
+            .then(|| format!("ada/p{}", n + 1))
+            .into_iter()
+            .collect();
+        needing(&w, &format!("p{n}"), "v1", &next);
+    }
+    // These need them side by side.
+    let from = |first: usize| -> Vec<String> {
+        (first..=last).rev().map(|n| format!("ada/p{n}")).collect()
+    };
+    needing(&w, "wide", "v1", &from(2));
+    needing(&w, "wider", "v1", &from(1));
+    needing(&w, "deeper", "v1", &["ada/p1".to_string()]);
+
+    // The named one is not counted, only what it needs.
+    assert_eq!(planned(&w, &["ada/p1"]).unwrap(), 1 + MOST_DEPENDENCIES);
+    assert_eq!(planned(&w, &["ada/wide"]).unwrap(), 1 + MOST_DEPENDENCIES);
+    for what in ["ada/wider", "ada/deeper"] {
+        let e = planned(&w, &[what]).expect_err("it was planned");
+        assert!(e.to_string().contains("64 packages more"), "{e}");
+        // What is named does not count either when something else needs it, wherever it is named.
+        for both in [[what, "ada/p1"], ["ada/p1", what]] {
+            assert_eq!(planned(&w, &both).unwrap(), 2 + MOST_DEPENDENCIES);
+        }
+    }
+    // Two that are fine alone do not get twice as many together.
+    needing(&w, "q", "v1", &[]);
+    needing(&w, "other", "v1", &["ada/q".to_string()]);
+    assert!(planned(&w, &["ada/wide", "ada/other"]).is_err());
+    assert!(!w.apps().exists());
+}
+
+#[test]
+fn an_update_of_many_named_packages_is_planned() {
+    let w = World::new();
+    let names: Vec<String> = (0..=MOST_DEPENDENCIES).map(|n| format!("p{n}")).collect();
+    let repos: Vec<String> = names.iter().map(|n| format!("ada/{n}")).collect();
+    let repos: Vec<&str> = repos.iter().map(String::as_str).collect();
+    for name in &names {
+        needing(&w, name, "v1", &[]);
+    }
+    install(&w, &repos).unwrap();
+    for name in &names {
+        needing(&w, name, "v2", &[]);
+    }
+    assert_eq!(planned(&w, &repos).unwrap(), MOST_DEPENDENCIES + 1);
 }

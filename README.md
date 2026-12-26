@@ -107,6 +107,19 @@ wpm install owner/repo
   installed one is replaced. A broken release leaves what works alone.
 - **A package cannot choose just any folder.** Not the root of a drive, not a folder with somebody else's files
   in it, not the folder of another package. A zip that tries to write outside its folder is refused.
+- **There are limits, and a package cannot raise them.** Going over one is an error, and what is installed stays
+  as it was.
+
+  | | At most |
+  |---|---|
+  | the file of a release | 1 GiB, and exactly the size the release says |
+  | a zip, unpacked | 4 GiB |
+  | entries in a zip, counting every folder it makes | 100,000 |
+  | a path inside a zip | 240 characters |
+  | the `.wpm` file | 64 KiB |
+  | an answer from GitHub about releases or a search | 8 MiB |
+  | packages that are needed by the ones you name | 64 |
+
 - **Removal is written down at install time.** `wpm remove` works without asking GitHub, and removes a package
   even when the package's own goodbye fails.
 

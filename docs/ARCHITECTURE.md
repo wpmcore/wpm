@@ -59,5 +59,7 @@ wpm-cli ──▶ wpm-core ──▶ wpm-manifest ◀── wpm-index
 2. `plan()` asks the `Source` for the tag, the `.wpm` file and the release's files. It changes
    nothing.
 3. `wpm-cli` prints the plan and asks.
-4. `apply()` downloads into `cache`, checks the sha256, unpacks into `stage`, swaps the new
-   version in, saves `installed.toml`, then runs the package's commands.
+4. `apply()` downloads into `cache`, checks the size and the sha256, unpacks into `stage`, swaps
+   the new version in, saves `installed.toml`, then runs the package's commands.
+
+What is taken from outside on the way has limits. They are all in `crates/core/src/limits.rs`.

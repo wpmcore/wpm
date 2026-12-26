@@ -11,6 +11,8 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 pub mod github;
 pub mod install;
+pub mod limits;
 pub mod source;
 pub mod state;
+mod unpack;
 pub use wpm_manifest::{manifest, paths, text};

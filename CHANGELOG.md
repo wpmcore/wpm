@@ -14,3 +14,6 @@
   `%GITHUB_TOKEN%` or `%GH_TOKEN%` in a `.wpm` is an error, a redirect away from `api.github.com` goes without
   the token, and a token with a line break in it is no longer shown in an error.
 - A redirect to an address that is not https is refused.
+- What a package can make wpm download, unpack and read has limits, listed in the README. A file that is larger
+  or smaller than its release says is refused, and a failed download or unpacking leaves nothing behind in
+  wpm's folder.

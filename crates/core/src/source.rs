@@ -1,7 +1,10 @@
 //! Where packages come from. GitHub is one answer; a folder on disk is another, for trying a
 //! package out before it is released and for tests.
+use crate::limits::{self, LARGEST_MANIFEST};
 use crate::manifest::{Repo, FILE};
 use anyhow::{bail, Context, Result};
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// One file of a release.
@@ -9,6 +12,7 @@ use std::path::{Path, PathBuf};
 pub struct Asset {
     pub name: String,
     pub url: String,
+    /// In bytes, as the release says. `download` holds the file to it.
     pub size: u64,
     /// The sha256 the host vouches for, in hex, if it gives one.
     pub sha256: Option<String>,
@@ -29,8 +33,32 @@ pub trait Source {
     fn assets(&self, repo: &Repo, tag: &str) -> Result<Vec<Asset>>;
     /// The text of the `.wpm` file as it was at this tag.
     fn manifest(&self, repo: &Repo, tag: &str) -> Result<String>;
+    /// Fails when the file does not have exactly the size the release says.
     fn download(&self, asset: &Asset, to: &Path) -> Result<()>;
     fn search(&self, words: &str) -> Result<Vec<Found>>;
+}
+
+/// Writes a file of a release to disk, and stops at the first byte that is one too many.
+pub(crate) fn save(from: impl Read, asset: &Asset, to: &Path) -> Result<()> {
+    let (name, size) = (&asset.name, asset.size);
+    let mut file = File::create(to).with_context(|| format!("cannot write {}", to.display()))?;
+    let got = std::io::copy(&mut from.take(size.saturating_add(1)), &mut file)
+        .with_context(|| format!("the download of {name} broke off"))?;
+    if got > size {
+        bail!("{name} is more than the {size} bytes the release says it has");
+    }
+    if got < size {
+        bail!("{name} ended after {got} of the {size} bytes the release says it has");
+    }
+    Ok(())
+}
+
+/// The text of a `.wpm` file on this computer.
+pub fn manifest_file(file: &Path) -> Result<String> {
+    let name = file.display();
+    let from = File::open(file).with_context(|| format!("cannot read {name}"))?;
+    let text = limits::read(from, LARGEST_MANIFEST, &name.to_string())?;
+    String::from_utf8(text).with_context(|| format!("{name} is not UTF-8 text"))
 }
 
 /// Packages in a folder: `<root>/<owner>/<repo>/<tag>/` holds the `.wpm` file and the files of
@@ -80,12 +108,15 @@ impl Source for Folder {
         Ok(out)
     }
     fn manifest(&self, repo: &Repo, tag: &str) -> Result<String> {
-        std::fs::read_to_string(self.repo(repo).join(tag).join(FILE))
-            .with_context(|| format!("{repo}@{tag} has no {FILE} file"))
+        let file = self.repo(repo).join(tag).join(FILE);
+        if !file.is_file() {
+            bail!("{repo}@{tag} has no {FILE} file");
+        }
+        manifest_file(&file)
     }
     fn download(&self, asset: &Asset, to: &Path) -> Result<()> {
-        std::fs::copy(&asset.url, to).with_context(|| format!("cannot copy {}", asset.url))?;
-        Ok(())
+        let from = File::open(&asset.url).with_context(|| format!("cannot read {}", asset.url))?;
+        save(from, asset, to)
     }
     fn search(&self, _: &str) -> Result<Vec<Found>> {
         bail!("a folder of packages cannot be searched")

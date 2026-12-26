@@ -10,7 +10,7 @@ use wpm_core::github::{GitHub, TOPIC};
 use wpm_core::install::{self, Ctx, Plan};
 use wpm_core::manifest::{self, Manifest, Repo};
 use wpm_core::paths::{self, system_env};
-use wpm_core::source::{Folder, Source};
+use wpm_core::source::{manifest_file, Folder, Source};
 use wpm_core::state::Installed;
 
 /// A package manager for the tools that make Windows better.
@@ -366,9 +366,7 @@ fn init(name: Option<String>) -> Result<()> {
 
 fn check(file: Option<PathBuf>) -> Result<()> {
     let file = file.unwrap_or_else(|| manifest::FILE.into());
-    let text = std::fs::read_to_string(&file)
-        .with_context(|| format!("cannot read {}", file.display()))?;
-    let m = Manifest::parse(&text)?;
+    let m = Manifest::parse(&manifest_file(&file)?)?;
     line!("{} is a package: {}", file.display(), m.name);
     line!(
         "  file       {}   (for a release tagged v1.2.3: {})",

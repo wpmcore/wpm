@@ -3,10 +3,12 @@
 //! First a plan is made, which changes nothing: what would be fetched, where it would go and what
 //! would be run. The user sees it and agrees. Then the plan is carried out, and the new version is
 //! downloaded, checked and unpacked in full before the old one is touched.
+use crate::limits::{amount, MOST_DEPENDENCIES, MOST_DOWNLOADED, MOST_ENTRIES, MOST_UNPACKED};
 use crate::manifest::{self, Manifest, Repo};
 use crate::paths::{self, Env};
 use crate::source::{Asset, Source};
 use crate::state::{Installed, Leftovers, Package};
+use crate::unpack::unzip;
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -52,8 +54,9 @@ pub struct Resolved {
 /// Works out what installing these would mean. Nothing on the computer changes.
 pub fn plan(ctx: &Ctx, state: &Installed, wanted: &[Repo]) -> Result<Resolved> {
     let mut out = Resolved::default();
+    let named: Vec<String> = wanted.iter().map(Repo::id).collect();
     for w in wanted {
-        resolve(ctx, state, w, true, &mut vec![], &mut out)?;
+        resolve(ctx, state, w, &named, &mut vec![], &mut out)?;
     }
     // Roles and commands: only one package can have each.
     for (i, p) in out.plans.iter().enumerate() {
@@ -142,7 +145,7 @@ fn resolve(
     ctx: &Ctx,
     state: &Installed,
     want: &Repo,
-    asked: bool,
+    named: &[String],
     above: &mut Vec<String>,
     out: &mut Resolved,
 ) -> Result<()> {
@@ -155,7 +158,7 @@ fn resolve(
     }
     let installed = state.from_repo(&id);
     // What something else needs is left as it is when it is there; `wpm update` is for the rest.
-    if let (false, Some(_)) = (asked, installed) {
+    if !above.is_empty() && installed.is_some() {
         return Ok(());
     }
     let tag = match &want.tag {
@@ -167,6 +170,12 @@ fn resolve(
             out.current.push(format!("{name} {tag}"));
             return Ok(());
         }
+    }
+    // What is above gets its plan once everything it needs has one.
+    let planned = out.plans.iter().map(|p| p.repo.id());
+    let needed = planned.chain(above.iter().cloned());
+    if !named.contains(&id) && needed.filter(|n| !named.contains(n)).count() >= MOST_DEPENDENCIES {
+        bail!("{id} is one too many: what you named may need at most {MOST_DEPENDENCIES} packages more");
     }
     let m = Manifest::parse(&ctx.source.manifest(want, &tag)?)
         .with_context(|| format!("{id}@{tag}"))?;
@@ -194,6 +203,13 @@ fn resolve(
             }
         );
     };
+    if asset.size > MOST_DOWNLOADED {
+        bail!(
+            "{id}@{tag}: {file} has {} bytes, and wpm downloads at most {}",
+            asset.size,
+            amount(MOST_DOWNLOADED)
+        );
+    }
     let path = paths::install_dir(&paths::expand(&m.install.path, ctx.env)?)
         .with_context(|| format!("{name}: install.path"))?;
     let config = m
@@ -221,7 +237,7 @@ fn resolve(
 
     above.push(id);
     for d in &m.depends {
-        resolve(ctx, state, &Repo::parse(d)?, false, above, out)?;
+        resolve(ctx, state, &Repo::parse(d)?, named, above, out)?;
     }
     above.pop();
     out.plans.push(Plan {
@@ -240,8 +256,49 @@ fn resolve(
     Ok(())
 }
 
+/// Downloads the new version, checks it and unpacks it into `stage`. The sha256 of what was downloaded.
+fn make_ready(
+    ctx: &Ctx,
+    plan: &Plan,
+    file: &Path,
+    stage: &Path,
+    most_unpacked: u64,
+) -> Result<String> {
+    let (m, name) = (&plan.manifest, &plan.manifest.name);
+    (ctx.say)(&format!(
+        "Downloading {} ({})",
+        plan.asset.name,
+        size(plan.asset.size)
+    ));
+    ctx.source.download(&plan.asset, file)?;
+    let sum = sha256(file)?;
+    if let Some(want) = plan.asset.sha256.as_ref().filter(|w| **w != sum) {
+        bail!("{} is not the file that was released: its sha256 is {sum}, and it should be {want}. Nothing was installed.", plan.asset.name);
+    }
+
+    let _ = std::fs::remove_dir_all(stage);
+    std::fs::create_dir_all(stage).with_context(|| format!("cannot create {}", stage.display()))?;
+    if plan.asset.name.to_lowercase().ends_with(".zip") {
+        unzip(file, stage, m.install.strip, most_unpacked, MOST_ENTRIES)
+            .with_context(|| format!("cannot unpack {}", plan.asset.name))?;
+    } else {
+        std::fs::copy(file, stage.join(&plan.asset.name))?;
+    }
+    for b in &m.install.bin {
+        if !stage.join(paths::inside(b)?).is_file() {
+            bail!("{name} says it has a program {b}, and {} does not hold one. Nothing was installed.", plan.asset.name);
+        }
+    }
+    Ok(sum)
+}
+
 /// Carries one plan out and writes down what is installed now.
 pub fn apply(ctx: &Ctx, state: &mut Installed, plan: &Plan) -> Result<()> {
+    apply_within(ctx, state, plan, MOST_UNPACKED)
+}
+
+/// `apply` with a limit of its own on what is unpacked, so that a test can reach it.
+fn apply_within(ctx: &Ctx, state: &mut Installed, plan: &Plan, most_unpacked: u64) -> Result<()> {
     let m = &plan.manifest;
     let name = &m.name;
     let (cache, stage) = (ctx.home.join("cache"), ctx.home.join("stage").join(name));
@@ -249,34 +306,13 @@ pub fn apply(ctx: &Ctx, state: &mut Installed, plan: &Plan) -> Result<()> {
         .with_context(|| format!("cannot create {}", cache.display()))?;
     let file = cache.join(format!("{name}-{}", plan.asset.name));
 
-    (ctx.say)(&format!(
-        "Downloading {} ({})",
-        plan.asset.name,
-        size(plan.asset.size)
-    ));
-    ctx.source.download(&plan.asset, &file)?;
-    let sum = sha256(&file)?;
-    if let Some(want) = plan.asset.sha256.as_ref().filter(|w| **w != sum) {
-        let _ = std::fs::remove_file(&file);
-        bail!("{} is not the file that was released: its sha256 is {sum}, and it should be {want}. Nothing was installed.", plan.asset.name);
-    }
-
     // All of the new version stands ready before the old one is touched.
-    let _ = std::fs::remove_dir_all(&stage);
-    std::fs::create_dir_all(&stage)
-        .with_context(|| format!("cannot create {}", stage.display()))?;
-    if plan.asset.name.to_lowercase().ends_with(".zip") {
-        unzip(&file, &stage, m.install.strip)
-            .with_context(|| format!("cannot unpack {}", plan.asset.name))?;
-    } else {
-        std::fs::copy(&file, stage.join(&plan.asset.name))?;
+    let ready = make_ready(ctx, plan, &file, &stage, most_unpacked);
+    if ready.is_err() {
+        let _ = std::fs::remove_dir_all(&stage);
+        let _ = std::fs::remove_file(&file);
     }
-    for b in &m.install.bin {
-        if !stage.join(paths::inside(b)?).is_file() {
-            let _ = std::fs::remove_dir_all(&stage);
-            bail!("{name} says it has a program {b}, and {} does not hold one. Nothing was installed.", plan.asset.name);
-        }
-    }
+    let sum = ready?;
 
     if let Some(old) = state.packages.get(name).cloned() {
         (ctx.say)(&format!("Replacing {name} {}", old.tag));
@@ -526,40 +562,6 @@ fn merge(from: &Path, to: &Path, keep: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-/// Unpacks a zip. An entry that points outside the folder ends it: such a file was made to do harm.
-fn unzip(file: &Path, to: &Path, strip: usize) -> Result<()> {
-    let mut zip = zip::ZipArchive::new(std::fs::File::open(file)?)?;
-    for i in 0..zip.len() {
-        let mut entry = zip.by_index(i)?;
-        let Some(inside) = entry.enclosed_name() else {
-            let name = entry
-                .name()
-                .map(|n| n.into_owned())
-                .unwrap_or_else(|_| format!("entry {i}"));
-            bail!("it holds a file that would land outside its folder: {name}")
-        };
-        let rel: PathBuf = inside.components().skip(strip).collect();
-        if rel.as_os_str().is_empty() {
-            continue;
-        }
-        let out = to.join(&rel);
-        if entry.is_dir() {
-            std::fs::create_dir_all(&out)?;
-            continue;
-        }
-        if let Some(parent) = out.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::io::copy(&mut entry, &mut std::fs::File::create(&out)?)?;
-        #[cfg(unix)]
-        if let Some(mode) = entry.unix_mode() {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&out, std::fs::Permissions::from_mode(mode & 0o777))?;
-        }
-    }
-    Ok(())
-}
-
 fn sha256(file: &Path) -> Result<String> {
     let mut f = std::fs::File::open(file)?;
     let (mut h, mut buf) = (Sha256::new(), vec![0u8; 1 << 16]);
@@ -676,6 +678,49 @@ mod tests {
                 c.get_envs().any(|(n, v)| n == name && v.is_none()),
                 "{name} is passed on"
             );
+        }
+    }
+
+    #[test]
+    fn a_zip_that_unpacks_to_too_much_changes_nothing() {
+        use std::io::Write;
+        let d = tempfile::tempdir().unwrap();
+        for (tag, length) in [("v1", 10), ("v2", 1_000_000)] {
+            let dir = d.path().join("source/ada/sample").join(tag);
+            std::fs::create_dir_all(&dir).unwrap();
+            let wpm = "name = \"sample\"\n[install]\nasset = \"a.zip\"\npath = \"%APPS%/sample\"\n";
+            std::fs::write(dir.join(manifest::FILE), wpm).unwrap();
+            let mut z = zip::ZipWriter::new(std::fs::File::create(dir.join("a.zip")).unwrap());
+            z.start_file("tool", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            z.write_all(&vec![b'x'; length]).unwrap();
+            z.finish().unwrap();
+        }
+        let ctx = Ctx {
+            source: &crate::source::Folder(d.path().join("source")),
+            home: d.path().join("wpm"),
+            env: &|_| Some(d.path().join("apps").to_string_lossy().into_owned()),
+            build: None,
+            run: false,
+            say: &|_| {},
+        };
+        let mut state = Installed::default();
+        let mut install = |tag: &str| {
+            let want = Repo::parse(&format!("ada/sample@{tag}")).unwrap();
+            let r = plan(&ctx, &state, &[want]).unwrap();
+            apply_within(&ctx, &mut state, &r.plans[0], 10_000)
+        };
+        install("v1").unwrap();
+        let e = install("v2").expect_err("it was installed");
+        assert!(format!("{e:#}").contains("10000 bytes"), "{e:#}");
+        let tool = std::fs::read(d.path().join("apps/sample/tool")).unwrap();
+        assert_eq!(
+            (tool.len(), state.packages["sample"].tag.as_str()),
+            (10, "v1")
+        );
+        for dir in ["stage", "cache"] {
+            let left = std::fs::read_dir(ctx.home.join(dir)).unwrap().count();
+            assert_eq!(left, 0, "{dir}");
         }
     }
 
