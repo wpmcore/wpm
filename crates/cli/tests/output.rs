@@ -54,24 +54,30 @@ fn steers(c: char) -> bool {
 
 #[test]
 fn a_tag_and_an_asset_name_cannot_steer_the_terminal() {
+    // Neither gets as far as the plan. The error shows them.
     let w = World::new(&format!("v1{BAD}"));
-    // The plan, the lines of the work, and everything that shows it again later.
-    let plan = w.wpm(&["info", "eve/trap"]);
-    assert!(plan.contains("trap v1\u{fffd}"), "{plan}");
-    assert!(plan.contains("trap-v1\u{fffd}"), "{plan}");
-    assert!(plan.contains("شريط 🚀"), "{plan}");
-    let done = w.wpm(&["install", "eve/trap", "--yes"]);
-    assert!(done.contains("Downloading trap-v1\u{fffd}"), "{done}");
-    assert!(done.contains("Done."), "{done}");
-    for args in [
-        &["install", "eve/trap", "--yes"][..],
-        &["list"],
-        &["info", "trap"],
-        &["remove", "trap", "--yes"],
-    ] {
-        let text = w.wpm(args);
-        assert!(text.contains("v1\u{fffd}"), "{args:?}: {text}");
+    for args in [&["info", "eve/trap"][..], &["install", "eve/trap", "--yes"]] {
+        let e = w.wpm(args);
+        assert!(e.contains("cannot be used by wpm"), "{e}");
+        assert!(e.contains("v1\u{fffd}"), "{e}");
     }
+    let w = World::new("v1");
+    let release = w.path("source/eve/trap/v1");
+    std::fs::rename(
+        release.join("trap-v1.txt"),
+        release.join(format!("x{BAD}.txt")),
+    )
+    .unwrap();
+    let e = w.wpm(&["info", "eve/trap"]);
+    assert!(e.contains("It has: x\u{fffd}"), "{e}");
+}
+
+#[test]
+fn letters_of_every_language_are_shown_as_they_are() {
+    let w = World::new("v1");
+    let plan = w.wpm(&["install", "eve/trap", "--yes"]);
+    assert!(plan.contains("شريط 🚀"), "{plan}");
+    assert!(plan.contains("Done."), "{plan}");
 }
 
 #[test]
@@ -95,6 +101,9 @@ fn what_is_written_down_cannot_steer_the_terminal() {
     // Another program changes installed.toml.
     let file = w.path("home/installed.toml");
     let text = std::fs::read_to_string(&file).unwrap();
+    let text = text
+        .replace("tag = \"v1\"", r#"tag = "v1\u001b[2K""#)
+        .replace("asset = \"trap-v1", r#"asset = "trap\u001b[2K"#);
     let bad = r#"description = "x\u001b[2K\ny"
 remove_run = "bye\u001b[1A""#;
     let text = text.replace("description = \"شريط 🚀\"", bad);
@@ -102,6 +111,8 @@ remove_run = "bye\u001b[1A""#;
     std::fs::write(&file, text).unwrap();
     let info = w.wpm(&["info", "trap"]);
     assert!(info.contains("x\u{fffd}[2K\u{fffd}y"), "{info}");
+    assert!(info.contains("trap (unknown)"), "{info}");
+    assert!(info.contains("trap\u{fffd}[2K"), "{info}");
     let gone = w.wpm(&["remove", "trap", "--yes"]);
     assert!(gone.contains("runs       bye\u{fffd}[1A"), "{gone}");
     // The line that comes from the library.

@@ -214,6 +214,20 @@ fn name(n: &str) -> Result<()> {
     Ok(())
 }
 
+/// What `is_tag` accepts, for an error.
+pub const TAG_RULE: &str =
+    "A tag is 1 to 64 letters (a to z), digits, `.`, `-`, `_` or `+`, and does not begin with `.` or `-`.";
+
+/// Whether wpm can use this as the tag of a release. Tags become parts of addresses, file names and folders, so
+/// every tag has to pass here before it is used, wherever it comes from.
+pub fn is_tag(tag: &str) -> bool {
+    (1..=64).contains(&tag.len())
+        && !tag.starts_with(['.', '-'])
+        && tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+}
+
 /// A command line in its words. Double quotes keep spaces together.
 pub fn words(line: &str) -> Result<Vec<String>> {
     let (mut out, mut word, mut quoted, mut any) = (vec![], String::new(), false, false);
@@ -274,11 +288,8 @@ impl Repo {
         };
         match path.split_once('/') {
             Some((o, n)) if part(o) && part(n) => {
-                if tag
-                    .as_deref()
-                    .is_some_and(|t| t.contains(['/', '\\', ' ', '?', '#']) || t.starts_with('.'))
-                {
-                    bail!("`{text}`: that is not the name of a release");
+                if tag.as_deref().is_some_and(|t| !is_tag(t)) {
+                    bail!("`{text}`: the tag cannot be used by wpm. {TAG_RULE}");
                 }
                 Ok(Repo {
                     owner: o.into(),
@@ -525,6 +536,51 @@ start = "sample.exe""#;
             "a/b@../../x",
         ] {
             assert!(Repo::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_tag_is_short_and_plain() {
+        let long = "1".repeat(64);
+        for good in [
+            "v1.2.3",
+            "1",
+            "V1_rc-2+build.5",
+            "_x",
+            "+1",
+            "v1..2",
+            "v1.",
+            &long,
+        ] {
+            let r = Repo::parse(&format!("a/b@{good}"));
+            assert_eq!(r.unwrap().tag.as_deref(), Some(good));
+        }
+        let too_long = "1".repeat(65);
+        for bad in [
+            ".",
+            "..",
+            ".1",
+            "-1",
+            "--yes",
+            "v1/2",
+            "v1/../2",
+            r"v1\2",
+            "v1%2f2",
+            "v 1",
+            "v1#2",
+            "v1?2",
+            "v1@2",
+            "v1:2",
+            "v1&2",
+            "v1\n2",
+            "v1\0",
+            "vé",
+            "v１",
+            "v1\u{202e}",
+            &too_long,
+        ] {
+            let e = Repo::parse(&format!("a/b@{bad}")).expect_err(bad);
+            assert!(e.to_string().contains("tag"), "{e}");
         }
     }
 

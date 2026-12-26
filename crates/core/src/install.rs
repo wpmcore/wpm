@@ -4,7 +4,7 @@
 //! would be run. The user sees it and agrees. Then the plan is carried out, and the new version is
 //! downloaded, checked and unpacked in full before the old one is touched.
 use crate::limits::{amount, MOST_DEPENDENCIES, MOST_DOWNLOADED, MOST_ENTRIES, MOST_UNPACKED};
-use crate::manifest::{self, Manifest, Repo};
+use crate::manifest::{self, is_tag, Manifest, Repo, TAG_RULE};
 use crate::paths::{self, Env};
 use crate::source::{Asset, Source};
 use crate::state::{Installed, Leftovers, Package};
@@ -165,6 +165,14 @@ fn resolve(
         Some(t) => t.clone(),
         None => ctx.source.latest(want)?,
     };
+    if !is_tag(&tag) {
+        // It can be as long as an answer of GitHub.
+        let mut shown: String = tag.chars().take(64).collect();
+        if shown.len() < tag.len() {
+            shown.push('…');
+        }
+        bail!("{id}: the release has the tag `{shown}`, which cannot be used by wpm. {TAG_RULE}");
+    }
     if let Some((name, p)) = installed.filter(|(_, p)| p.tag == tag) {
         if p.path.exists() {
             out.current.push(format!("{name} {tag}"));

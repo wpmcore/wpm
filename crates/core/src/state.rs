@@ -1,10 +1,13 @@
 //! What is installed. One file in wpm's folder; everything `remove` and `update` need is in it,
 //! so that they work without asking GitHub.
-use crate::manifest::toml_error;
+use crate::manifest::{is_tag, toml_error};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+/// Stands for a tag that cannot be right. Not a tag itself, so no release is ever taken for this one.
+const UNKNOWN_TAG: &str = "(unknown)";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Installed {
@@ -30,6 +33,7 @@ pub struct Leftovers {
 pub struct Package {
     /// `owner/repo`, in lower case.
     pub repo: String,
+    /// `(unknown)` when what was written down is not a tag wpm can use.
     pub tag: String,
     pub asset: String,
     /// Of the file that was installed.
@@ -59,13 +63,18 @@ impl Installed {
     }
     pub fn load(home: &Path) -> Result<Installed> {
         let f = Self::file(home);
-        match std::fs::read_to_string(&f) {
+        let mut all: Installed = match std::fs::read_to_string(&f) {
             Ok(t) => toml::from_str(&t)
                 .map_err(|e| toml_error(&t, &e))
-                .with_context(|| format!("{} is damaged; nothing was changed", f.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Installed::default()),
-            Err(e) => Err(e).with_context(|| format!("cannot read {}", f.display())),
+                .with_context(|| format!("{} is damaged; nothing was changed", f.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Installed::default(),
+            Err(e) => return Err(e).with_context(|| format!("cannot read {}", f.display())),
+        };
+        // Not an error: wpm 0.1.1 took tags that are refused now, and those packages must stay removable.
+        for p in all.packages.values_mut().filter(|p| !is_tag(&p.tag)) {
+            p.tag = UNKNOWN_TAG.into();
         }
+        Ok(all)
     }
     /// Written next to the old file and then put in its place, so that a crash leaves one of the two whole.
     pub fn save(&self, home: &Path) -> Result<()> {

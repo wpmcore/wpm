@@ -17,3 +17,6 @@
 - What a package can make wpm download, unpack and read has limits, listed in the README. A file that is larger
   or smaller than its release says is refused, and a failed download or unpacking leaves nothing behind in
   wpm's folder.
+- A release whose tag holds anything but ASCII letters, digits, `.`, `-`, `_` and `+`, begins with `.` or `-`, or is
+  longer than 64 characters is refused. A package installed from such a release shows `(unknown)` as its version;
+  it can be updated and removed as before.

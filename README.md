@@ -38,6 +38,9 @@ wpm check       # reads it back and names any mistake
 Then publish a release whose tag is the version (`v1.2.0`) and attach the file that `.wpm` names. Give the
 repository the topic `wpm-package` so that `wpm search` finds it.
 
+A tag is 1 to 64 characters: letters from a to z in either case, digits, `.`, `-`, `_` and `+`. It does not begin
+with `.` or `-`. wpm refuses a release with any other tag, such as `release/1.2`.
+
 ### The `.wpm` file
 
 It is TOML. Only `name`, `install.asset` and `install.path` are required.

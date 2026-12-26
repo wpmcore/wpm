@@ -1159,3 +1159,76 @@ fn an_update_of_many_named_packages_is_planned() {
     }
     assert_eq!(planned(&w, &repos).unwrap(), MOST_DEPENDENCIES + 1);
 }
+
+/// Says which release is the newest.
+fn newest(w: &World, tag: &str) {
+    std::fs::write(w.dir.path().join("source/ada/sample/latest"), tag).unwrap();
+}
+
+#[test]
+fn a_newest_release_with_a_tag_wpm_cannot_use_is_refused() {
+    let text = wpm("sample", "").replace("sample-{version}.zip", "a.zip");
+    let long = "1".repeat(65);
+    for tag in [
+        "v2/x",
+        "v1.0.0/../v2",
+        "../sample/v2",
+        "v2%2fx",
+        "v2#x",
+        "v2 x",
+        "-v2",
+        ".v2",
+        "vé",
+        &long,
+    ] {
+        // Everything else about this release is right.
+        let w = before_an_update(&text);
+        w.release("ada/sample", tag, &text, "a.zip", &[("tool", "two")]);
+        newest(&w, tag);
+        refused(&w, &w.source(), "cannot be used by wpm");
+        refused(&w, &w.source(), "ada/sample");
+        refused(&w, &w.source(), tag.get(..60).unwrap_or(tag));
+
+        // And where nothing is installed yet, nothing is written at all.
+        std::fs::remove_dir_all(w.home()).unwrap();
+        std::fs::remove_dir_all(w.apps()).unwrap();
+        install(&w, &["ada/sample"]).expect_err(tag);
+        assert!(!w.home().exists() && !w.apps().exists(), "{tag}");
+    }
+}
+
+#[test]
+fn an_endless_tag_is_not_shown_in_full() {
+    let w = before_an_update(&wpm("sample", ""));
+    newest(&w, &"é".repeat(100_000));
+    let e = install(&w, &["ada/sample"]).unwrap_err().to_string();
+    assert!(e.contains("cannot be used by wpm"), "{}", e.len());
+    assert!(e.chars().count() < 400, "{}", e.len());
+}
+
+#[test]
+fn a_bad_tag_in_the_list_of_what_is_installed_is_not_used() {
+    let bad = "../../x%2f#";
+    let spoiled = || {
+        let w = before_an_update(&wpm("sample", ""));
+        let file = w.home().join("installed.toml");
+        let text = read(&file).replace("tag = \"v1.0.0\"", &format!("tag = \"{bad}\""));
+        assert!(text.contains(bad));
+        std::fs::write(file, text).unwrap();
+        w
+    };
+    let w = spoiled();
+    assert_eq!(w.state().packages["sample"].tag, "(unknown)");
+    // The release that claims the same tag is not taken for the one that is there.
+    newest(&w, bad);
+    install(&w, &["ada/sample"]).expect_err("it was used");
+    // An update brings a good one.
+    newest(&w, "v2.0.0");
+    let r = install(&w, &["ada/sample"]).unwrap();
+    assert_eq!(r.plans[0].from.as_deref(), Some("(unknown)"));
+    assert_eq!(w.state().packages["sample"].tag, "v2.0.0");
+    // And it can be removed, which must work whatever is written there.
+    let w = spoiled();
+    remove(&w, "sample", false).unwrap();
+    assert!(!w.apps().join("sample").exists());
+}
