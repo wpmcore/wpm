@@ -36,8 +36,6 @@ impl World {
             .args(args)
             .env("WPM_SOURCE", self.path("source"))
             .env("WPM_HOME", self.path("home"))
-            .env("LOCALAPPDATA", self.path("local"))
-            .env("APPS", self.path("local/Programs"))
             .output()
             .unwrap();
         let text = String::from_utf8(out.stdout).unwrap() + &String::from_utf8(out.stderr).unwrap();
@@ -79,6 +77,52 @@ fn letters_of_every_language_are_shown_as_they_are() {
     let plan = w.wpm(&["install", "eve/trap", "--yes"]);
     assert!(plan.contains("شريط 🚀"), "{plan}");
     assert!(plan.contains("Done."), "{plan}");
+}
+
+#[test]
+fn the_plan_of_a_move_names_both_folders() {
+    let w = World::new("v1");
+    let first = w.wpm(&["install", "eve/trap", "--yes"]);
+    assert!(!first.contains("moves from"), "{first}");
+    // As if 0.1.1 had installed it.
+    let (before, after) = (
+        w.path("tools/trap"),
+        w.path("home").join("apps").join("trap"),
+    );
+    std::fs::create_dir_all(&before).unwrap();
+    let file = w.path("home/installed.toml");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let path = text.lines().find(|l| l.starts_with("path = ")).unwrap();
+    let text = text.replace(path, &format!("path = '{}'", before.display()));
+    std::fs::write(&file, text).unwrap();
+    let _ = std::fs::remove_dir_all(w.path("home/apps"));
+    let (v1, v2) = (w.path("source/eve/trap/v1"), w.path("source/eve/trap/v2"));
+    std::fs::create_dir_all(&v2).unwrap();
+    std::fs::copy(v1.join(".wpm"), v2.join(".wpm")).unwrap();
+    std::fs::write(v2.join("trap-v2.txt"), "x").unwrap();
+    let plan = w.wpm(&["update", "--yes"]);
+    let (before, after) = (before.display(), after.display());
+    assert!(plan.contains(&format!("  folder     {after}\n")), "{plan}");
+    assert!(plan.contains(&format!("  moves from {before}\n")), "{plan}");
+}
+
+#[test]
+fn check_says_that_the_folder_is_not_up_to_the_package() {
+    let w = World::new("v1");
+    let file = w.path("source/eve/trap/v1/.wpm");
+    let args = ["check", file.to_str().unwrap()];
+    let said = w.wpm(&args);
+    let about = said.lines().filter(|l| l.contains("install.path"));
+    assert_eq!(about.count(), 1, "{said}");
+    assert!(said.contains("no longer used"), "{said}");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let without = text.lines().filter(|l| !l.starts_with("path"));
+    std::fs::write(&file, without.collect::<Vec<_>>().join("\n")).unwrap();
+    let said = w.wpm(&args);
+    assert!(
+        said.contains("is a package") && !said.contains("install.path"),
+        "{said}"
+    );
 }
 
 #[test]

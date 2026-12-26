@@ -35,8 +35,9 @@ pub struct Manifest {
 pub struct Install {
     /// The file of the release to take. `{version}` is the tag without a leading `v`, `{tag}` the tag as it is.
     pub asset: String,
-    /// The folder it goes into. `%NAME%` is filled in from the environment.
-    pub path: String,
+    /// Not used: wpm picks the folder. wpm 0.1.1 cannot read a file without it, so it stays a word that is known.
+    #[serde(default)]
+    pub path: Option<String>,
     /// How many leading folders of a zip to leave out.
     #[serde(default)]
     pub strip: usize,
@@ -79,6 +80,7 @@ impl Manifest {
     fn check(&self) -> Result<()> {
         self.check_characters()?;
         name(&self.name)?;
+        folder_name(&self.name)?;
         for p in &self.provides {
             name(p).with_context(|| format!("provides `{p}`"))?;
         }
@@ -94,9 +96,6 @@ impl Manifest {
         let a = &self.install.asset;
         if a.is_empty() || a.contains(['/', '\\']) {
             bail!("install.asset `{a}` must be the name of one file of a release");
-        }
-        if self.install.path.trim().is_empty() {
-            bail!("install.path is empty");
         }
         let mut commands: BTreeMap<String, &String> = BTreeMap::new();
         for b in &self.install.bin {
@@ -153,7 +152,7 @@ impl Manifest {
             ("provides", provides),
             ("depends", depends),
             ("install.asset", one(asset)),
-            ("install.path", one(path)),
+            ("install.path", path.as_slice()),
             ("install.bin", bin),
             ("install.run", run.as_slice()),
             ("install.start", start.as_slice()),
@@ -217,6 +216,15 @@ fn name(n: &str) -> Result<()> {
         && n.chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
     if !ok {
         bail!("the name `{n}` must be lowercase letters, digits, `-`, `_` or `.`, beginning with a letter or digit");
+    }
+    Ok(())
+}
+
+/// The name of a package is the name of its folder too.
+fn folder_name(n: &str) -> Result<()> {
+    // Windows drops a dot at the end, which would make `tool.` the folder of `tool`.
+    if n.ends_with('.') || paths::is_device(n) {
+        bail!("the name `{n}` cannot be used: the package gets a folder of that name, and to Windows it is a device such as `nul`, or ends in a dot");
     }
     Ok(())
 }
@@ -341,8 +349,6 @@ description = ""
 [install]
 # The file of the release to take. {{version}} is the tag without a leading v.
 asset = "{name}-{{version}}-x64.zip"
-# Where it goes.
-path = "%LOCALAPPDATA%\\Programs\\{name}"
 # Programs that get a command of their own.
 # bin = ["{name}.exe"]
 # A command that sets it up (waited for), and one that starts it (left running).
@@ -396,12 +402,43 @@ files = ["%LOCALAPPDATA%\\Sample\\config.toml"]
 
     #[test]
     fn the_least_a_package_needs() {
-        let m = Manifest::parse(
-            "name = \"x\"\n[install]\nasset = \"x.exe\"\npath = \"%LOCALAPPDATA%\\\\x\"",
-        )
-        .unwrap();
+        let m = Manifest::parse("name = \"x\"\n[install]\nasset = \"x.exe\"").unwrap();
         assert!(m.provides.is_empty() && m.remove.run.is_none() && m.config.files.is_empty());
         assert_eq!(m.min_build().unwrap(), None);
+    }
+
+    #[test]
+    fn a_package_need_not_say_where_it_goes() {
+        let parse = |path: &str| {
+            Manifest::parse(&format!(
+                "name = \"x\"\n[install]\nasset = \"x.exe\"\n{path}"
+            ))
+        };
+        parse("").unwrap();
+        // Files written for wpm 0.1.1 have it, and whatever it says is not looked at.
+        for path in ["%LOCALAPPDATA%/x", "", "..", "%GH_TOKEN%"] {
+            parse(&format!("path = '{path}'\n")).unwrap();
+        }
+        assert!(!starter("tool").contains("path ="));
+    }
+
+    #[test]
+    fn a_name_that_cannot_be_a_folder_on_windows_is_refused() {
+        let named = |name: &str| SAMPLE.replace("name = \"sample\"", &format!("name = \"{name}\""));
+        for bad in [
+            "nul", "con", "aux.tool", "com1", "lpt9.x", "tool.", "tool..", "a.",
+        ] {
+            let e = format!("{:#}", Manifest::parse(&named(bad)).expect_err(bad));
+            assert!(e.contains(&format!("`{bad}`")), "{e}");
+        }
+        for good in ["null", "com10", "console", "a.nul", "a.b", "a..b", "7z"] {
+            Manifest::parse(&named(good)).unwrap();
+        }
+        // A role is no folder.
+        for role in ["nul", "tool."] {
+            let with = format!("provides = [\"{role}\"]");
+            Manifest::parse(&SAMPLE.replace("provides = [\"taskbar\"]", &with)).unwrap();
+        }
     }
 
     #[test]

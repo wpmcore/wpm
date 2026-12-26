@@ -4,5 +4,6 @@ description = "A package manager for the tools that make Windows better"
 
 [install]
 asset = "wpm-{version}-x64.zip"
+# Not used any more, but wpm 0.1.1 cannot read this file without it, and has to: it is how it finds a newer wpm.
 path = "%LOCALAPPDATA%\\Programs\\wpm"
 bin = ["wpm.exe"]

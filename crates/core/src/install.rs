@@ -39,6 +39,8 @@ pub struct Plan {
     pub manifest: Manifest,
     pub asset: Asset,
     pub path: PathBuf,
+    /// The folder it is in now, when that is another one. wpm 0.1.1 let packages choose.
+    pub moves_from: Option<PathBuf>,
     pub config: Vec<PathBuf>,
     /// The names of the commands it gets.
     pub shims: Vec<String>,
@@ -62,12 +64,20 @@ pub fn plan(ctx: &Ctx, state: &Installed, wanted: &[Repo]) -> Result<Resolved> {
         resolve(ctx, state, w, &named, &mut vec![], &mut out)?;
     }
     // Roles and commands: only one package can have each.
-    for (i, p) in out.plans.iter().enumerate() {
-        let others = state
-            .packages
-            .iter()
-            .filter(|(n, _)| !out.plans.iter().any(|q| &q.manifest.name == *n));
-        for (name, other) in others {
+    let others: Vec<(&String, &Package, PathBuf)> = state
+        .packages
+        .iter()
+        .filter(|(n, _)| !out.plans.iter().any(|q| &q.manifest.name == *n))
+        .map(|(n, p)| (n, p, on_disk(&p.path)))
+        .collect();
+    // Where each goes, and the folder it moves out of.
+    let folders: Vec<(PathBuf, Option<PathBuf>)> = out
+        .plans
+        .iter()
+        .map(|p| (on_disk(&p.path), p.moves_from.as_deref().map(on_disk)))
+        .collect();
+    for (i, (p, (to, from))) in out.plans.iter().zip(&folders).enumerate() {
+        for (name, other, there) in &others {
             if let Some(role) = p
                 .manifest
                 .provides
@@ -79,7 +89,7 @@ pub fn plan(ctx: &Ctx, state: &Installed, wanted: &[Repo]) -> Result<Resolved> {
             if let Some(s) = p.shims.iter().find(|s| other.shims.contains(s)) {
                 bail!("{} and {name} both want the command {s}", p.manifest.name);
             }
-            if within(&p.path, &other.path) || within(&other.path, &p.path) {
+            if overlap(to, there) {
                 bail!(
                     "{} would be installed into the folder of {name} ({})",
                     p.manifest.name,
@@ -87,7 +97,7 @@ pub fn plan(ctx: &Ctx, state: &Installed, wanted: &[Repo]) -> Result<Resolved> {
                 );
             }
         }
-        for q in &out.plans[..i] {
+        for (q, (q_to, q_from)) in out.plans.iter().zip(&folders).take(i) {
             if let Some(role) = p
                 .manifest
                 .provides
@@ -107,7 +117,11 @@ pub fn plan(ctx: &Ctx, state: &Installed, wanted: &[Repo]) -> Result<Resolved> {
                     q.manifest.name
                 );
             }
-            if within(&p.path, &q.path) || within(&q.path, &p.path) {
+            // The folder one moves out of is emptied. The other cannot be in there by then.
+            let emptied = |old: &Option<PathBuf>, new: &Path| {
+                old.as_ref().is_some_and(|old| overlap(old, new))
+            };
+            if overlap(to, q_to) || emptied(from, q_to) || emptied(q_from, to) {
                 bail!(
                     "{} and {} would share a folder ({})",
                     p.manifest.name,
@@ -133,6 +147,10 @@ fn same(a: &Path, b: &Path) -> bool {
     } else {
         a == b
     }
+}
+/// Whether one of these folders is the other or is in it. A folder can have several names: see `on_disk`.
+fn overlap(a: &Path, b: &Path) -> bool {
+    within(a, b) || within(b, a)
 }
 /// Whether a file is one of those to keep.
 fn kept(keep: &[PathBuf], p: &Path) -> bool {
@@ -221,9 +239,11 @@ fn resolve(
             amount(MOST_DOWNLOADED)
         );
     }
-    let own = installed.map(|(_, p)| p.path.as_path());
-    let path =
-        folder(ctx, &m.install.path, own).with_context(|| format!("{name}: install.path"))?;
+    let path = package_dir(&ctx.home, name)?;
+    let now = installed.map(|(_, p)| &p.path);
+    let moves_from = now
+        .filter(|now| !same(&on_disk(now), &on_disk(&path)))
+        .cloned();
     let config = m
         .config
         .files
@@ -241,7 +261,8 @@ fn resolve(
         .filter(|l| same(&l.path, &path))
         .flat_map(credible)
         .collect();
-    if own != Some(&path) && path.is_dir() && !only(&path, &left) {
+    let own = now.is_some() && moves_from.is_none();
+    if !own && path.is_dir() && !only(&path, &left) {
         bail!("{name} wants to be installed into {}, which is there already and has things in it that wpm has not written down as left by {id}. Move them away first.", path.display());
     }
     let mut shims = vec![];
@@ -269,6 +290,7 @@ fn resolve(
         manifest: m,
         asset,
         path,
+        moves_from,
         config,
         shims,
         from: installed.map(|(_, p)| p.tag.clone()),
@@ -276,27 +298,25 @@ fn resolve(
     Ok(())
 }
 
-/// The folder a package goes into. It keeps the one it has, wherever 0.1.1 put it; a new one has to be in a
-/// place for packages.
-fn folder(ctx: &Ctx, text: &str, own: Option<&Path>) -> Result<PathBuf> {
-    let text = paths::expand(text, ctx.env)?;
-    if let (Some(own), Ok(asked)) = (own, paths::install_dir(&text)) {
-        let tidy = |p: &Path| p.components().collect::<PathBuf>();
-        if same(&tidy(own), &tidy(&asked)) {
-            return Ok(own.to_path_buf());
-        }
-    }
-    let path = paths::new_install_dir(&text, &ctx.home, ctx.env)?;
-    // Once more as the disk has it: a link or a short name such as `PROGRA~1` is a second way to a folder.
-    let (real, home) = (on_disk(&path), on_disk(&ctx.home));
-    if within(&real, &home) || within(&home, &real) {
-        return Err(paths::refused(&text, paths::WPMS_OWN, ctx.env));
-    }
+/// The folder of a package. wpm picks it, and nothing in the package has a say in it.
+pub fn package_dir(home: &Path, name: &str) -> Result<PathBuf> {
+    // `WPM_HOME` can be a path from where wpm runs, and what is written down has to hold everywhere.
+    let path = std::path::absolute(home)
+        .with_context(|| format!("cannot tell where {} is", home.display()))?
+        .join("apps")
+        .join(name);
+    // The check of removal: what does not pass it could be installed and never removed.
+    paths::install_dir(&path.to_string_lossy())
+        .context("wpm cannot keep packages there. Set WPM_HOME to another folder")?;
     Ok(path)
 }
 
-/// A path without links and short names, as far as it exists.
+/// A path without links and short names such as `PROGRA~1`, as far as it exists.
 fn on_disk(path: &Path) -> PathBuf {
+    // Only looking at a path on a network connects to it. Nobody gets to have that done by writing one down.
+    if paths::install_dir(&path.to_string_lossy()).is_err() {
+        return path.to_path_buf();
+    }
     let full = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     for there in full.ancestors() {
         if let (Ok(real), Ok(rest)) = (there.canonicalize(), full.strip_prefix(there)) {
@@ -369,7 +389,7 @@ fn apply_within(ctx: &Ctx, state: &mut Installed, plan: &Plan, most_unpacked: u6
         retire(ctx, name, &old, &old.config)?;
         // It moves to another folder. What stays in this one is still its own, should it come back.
         // Looked up now, as the new folder can be inside the old one.
-        if !same(&old.path, &plan.path) {
+        if plan.moves_from.is_some() {
             write_down_left(state, &old);
         }
     }
@@ -772,7 +792,7 @@ mod tests {
         for (tag, length) in [("v1", 10), ("v2", 1_000_000)] {
             let dir = d.path().join("source/ada/sample").join(tag);
             std::fs::create_dir_all(&dir).unwrap();
-            let wpm = "name = \"sample\"\n[install]\nasset = \"a.zip\"\npath = \"%APPS%/sample\"\n";
+            let wpm = "name = \"sample\"\n[install]\nasset = \"a.zip\"\n";
             std::fs::write(dir.join(manifest::FILE), wpm).unwrap();
             let mut z = zip::ZipWriter::new(std::fs::File::create(dir.join("a.zip")).unwrap());
             z.start_file("tool", zip::write::SimpleFileOptions::default())
@@ -782,8 +802,8 @@ mod tests {
         }
         let ctx = Ctx {
             source: &crate::source::Folder(d.path().join("source")),
-            home: d.path().join("wpm"),
-            env: &|_| Some(d.path().join("apps").to_string_lossy().into_owned()),
+            home: d.path().to_path_buf(),
+            env: &|_| None,
             build: None,
             run: false,
             say: &|_| {},

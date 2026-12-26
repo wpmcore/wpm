@@ -15,13 +15,14 @@ impl World {
             dir: tempfile::tempdir().unwrap(),
         }
     }
-    /// `apps` is the place for packages. It has to follow from `LOCALAPPDATA`: Windows gives every new process
-    /// a `ProgramFiles` of its own, whatever it is started with.
+    /// `apps` is the folder of the packages, in wpm's own.
     fn path(&self, inside: &str) -> PathBuf {
-        match inside.strip_prefix("apps") {
-            Some(rest) => self.dir.path().join(format!("local/Programs{rest}")),
-            None => self.dir.path().join(inside),
-        }
+        let home = if inside.starts_with("apps") {
+            "home"
+        } else {
+            ""
+        };
+        self.dir.path().join(home).join(inside)
     }
     /// Publishes `eve/<name>` with this `.wpm`, whose asset is `a.txt`.
     fn release(&self, name: &str, install: &str, rest: &str) {
@@ -42,7 +43,6 @@ impl World {
             .args(args)
             .env("WPM_SOURCE", self.path("source"))
             .env("WPM_HOME", self.path("home"))
-            .env("LOCALAPPDATA", self.path("local"))
             .env("APPS", self.path("apps"))
             .env("GITHUB_TOKEN", TOKEN)
             .env("GH_TOKEN", TOKEN)
@@ -127,7 +127,6 @@ fn what_a_package_starts_does_not_get_the_token() {
 #[test]
 fn a_package_cannot_write_the_token_into_its_plan_or_commands() {
     let w = World::new();
-    w.release("a", "path = \"%APPS%/%GITHUB_TOKEN%\"", "");
     w.release(
         "b",
         "path = \"%APPS%/b\"",
@@ -138,11 +137,7 @@ fn a_package_cannot_write_the_token_into_its_plan_or_commands() {
         "path = \"%APPS%/c\"\nrun = \"cmd /c echo %GitHub_Token%\"",
         "",
     );
-    for (repo, name) in [
-        ("eve/a", "%GITHUB_TOKEN%"),
-        ("eve/b", "%gh_token%"),
-        ("eve/c", "%GitHub_Token%"),
-    ] {
+    for (repo, name) in [("eve/b", "%gh_token%"), ("eve/c", "%GitHub_Token%")] {
         let (ok, text) = w.wpm(&["install", repo, "--yes"]);
         assert!(!ok && text.contains(name), "{text}");
         assert!(!w.path("apps").exists(), "{repo} was installed");

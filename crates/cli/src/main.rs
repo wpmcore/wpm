@@ -293,6 +293,9 @@ fn show(p: &Plan) {
         install::size(p.asset.size)
     );
     line!("  folder     {}", p.path.display());
+    if let Some(old) = &p.moves_from {
+        line!("  moves from {}", old.display());
+    }
     let lines = [
         ("runs     ", &m.install.run),
         ("starts   ", &m.install.start),
@@ -373,12 +376,10 @@ fn check(file: Option<PathBuf>) -> Result<()> {
         m.install.asset,
         m.asset("v1.2.3")
     );
-    // On this computer; the variables may be set differently elsewhere.
-    let folder = paths::expand(&m.install.path, &system_env)
-        .and_then(|p| paths::new_install_dir(&p, &paths::home(&system_env)?, &system_env));
-    match folder {
-        Ok(p) => line!("  folder     {}", p.display()),
-        Err(e) => line!("  folder     {}   (here: {e:#})", m.install.path),
+    let folder = install::package_dir(&paths::home(&system_env)?, &m.name)?;
+    line!("  folder     {}   (on this computer)", folder.display());
+    if m.install.path.is_some() {
+        line!("  install.path is no longer used: wpm picks the folder. Only wpm 0.1.1 and older need it.");
     }
     for (what, c) in [
         ("runs     ", &m.install.run),

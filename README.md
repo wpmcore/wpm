@@ -43,7 +43,7 @@ with `.` or `-`. wpm refuses a release with any other tag, such as `release/1.2`
 
 ### The `.wpm` file
 
-It is TOML. Only `name`, `install.asset` and `install.path` are required.
+It is TOML. Only `name` and `install.asset` are required.
 
 ```toml
 name = "sample"
@@ -54,7 +54,6 @@ depends = ["owner/other"]
 
 [install]
 asset = "Sample-{version}-x64.zip"
-path = "%LOCALAPPDATA%\\Programs\\Sample"
 bin = ["sample.exe"]
 run = "sample.exe --setup"
 start = "sample.exe"
@@ -68,19 +67,19 @@ files = ["%LOCALAPPDATA%\\Sample\\config.toml"]
 
 | Key | Meaning |
 |---|---|
-| `name` | What `wpm remove` and `wpm list` call it. Lowercase letters, digits, `-`, `_`, `.`. |
+| `name` | What `wpm remove` and `wpm list` call it, and the name of its folder. 1 to 64 lowercase letters, digits, `-`, `_` and `.`, beginning with a letter or digit. It cannot end in a dot or be a device name of Windows such as `nul`. |
 | `description` | One line. |
 | `windows` | The oldest build of Windows it works on. On an older one wpm refuses to install it. |
 | `provides` | Roles only one installed package can fill. Two packages that are both a `taskbar` cannot be installed together. |
 | `depends` | Other packages it needs, as `owner/repo`. They are installed first, and cannot be removed while it is there. |
 | `install.asset` | The file of the release to take. `{version}` is the tag without a leading `v`, `{tag}` the tag as it is. A `.zip` is unpacked; anything else is put into the folder as it is. |
-| `install.path` | The folder it goes into. `%NAME%` is filled in from the environment, except `GITHUB_TOKEN` and `GH_TOKEN`, which no package gets to see. It must be a folder inside `%LOCALAPPDATA%\Programs` or `%ProgramFiles%`, not one of these itself, and not wpm's own folder. `..`, network paths and paths such as `\\?\C:\…` are refused. |
+| `install.path` | Not used any more: wpm picks the folder. wpm 0.1.1 cannot read a `.wpm` without it, so keep it as long as people with 0.1.1 should be able to install the package. |
 | `install.strip` | How many leading folders of the zip to leave out. |
 | `install.bin` | Programs inside the package that get a command of their own, in wpm's `bin` folder. The command is the program's name in lower case, without its folders and ending. That must be 1 to 64 letters (a to z), digits, `.`, `-` or `_`; it cannot begin with `.` or `-`, hold `..`, or be a device name of Windows such as `nul`. No two programs of a package can get the same command, and only wpm itself gets `wpm`, with any ending. |
 | `install.run` | A command that sets the package up. wpm waits for it. |
 | `install.start` | A command that starts the package. It is left running. |
 | `remove.run` | A command that undoes what the package did to the system (quit, unregister, restore), run before its files go. |
-| `config.files` | The user's own settings. Each must be a full path without `..`. They stay through updates and removal. `--purge` deletes the ones inside `install.path`; it leaves any other where it is and names it, so that you can delete it yourself. |
+| `config.files` | The user's own settings. Each must be a full path without `..`. They stay through updates and removal. `--purge` deletes the ones inside the package's folder; it leaves any other where it is and names it, so that you can delete it yourself. |
 
 Commands run in the folder of the package, and a program that is in that folder is the one that runs. A word
 nobody knows in the file is an error, so that a typo does not pass quietly. So is a control character in any
@@ -108,8 +107,9 @@ wpm install owner/repo
   The sha256 of what was installed is kept and shown by `wpm info name`.
 - **The old version is touched last.** A new version is downloaded, checked and unpacked in full before the
   installed one is replaced. A broken release leaves what works alone.
-- **A package cannot choose just any folder.** Not the root of a drive, not a folder with somebody else's files
-  in it, not the folder of another package. A zip that tries to write outside its folder is refused.
+- **wpm picks the folder, the package does not.** Every package goes into a folder of its own, `apps\<name>` in
+  wpm's folder. If somebody else's files are in there already, wpm refuses. A zip that tries to write outside its
+  folder is refused.
 - **There are limits, and a package cannot raise them.** Going over one is an error, and what is installed stays
   as it was.
 
@@ -134,8 +134,9 @@ its commands run as you. wpm shows you what they are; whether to trust the repos
 | | |
 |---|---|
 | `%LOCALAPPDATA%\wpm\installed.toml` | what is installed, and which settings packages left behind |
+| `%LOCALAPPDATA%\wpm\apps\<name>` | the files of a package. One that wpm 0.1.1 installed elsewhere moves here with its next update; settings it has in the old folder stay there |
 | `%LOCALAPPDATA%\wpm\bin` | the commands of packages; put it at the end of your `PATH`. Placed first, a package's command can hide a command of Windows |
-| `WPM_HOME` | another folder for both of these |
+| `WPM_HOME` | another folder for all of these, on this computer and not on a network |
 | `GITHUB_TOKEN` or `GH_TOKEN` | lets GitHub answer more often than 60 times an hour. It is sent to `api.github.com` only, and the commands of packages do not get it |
 
 ## Not yet

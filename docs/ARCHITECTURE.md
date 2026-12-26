@@ -26,7 +26,7 @@ wpm/
 
 | Crate | Kind | Job | May depend on |
 |---|---|---|---|
-| `wpm-manifest` | library | Parse and check `.wpm`; `Repo`; `%VAR%` expansion; the rules for install folders and paths inside a package; making text from outside safe to show. No network, no writes. | `anyhow`, `serde`, `toml` |
+| `wpm-manifest` | library | Parse and check `.wpm`; `Repo`; `%VAR%` expansion; the rules for names, for folders that were written down and for paths inside a package; making text from outside safe to show. No network, no writes. | `anyhow`, `serde`, `toml` |
 | `wpm-core` | library | The `Source` trait, GitHub, `installed.toml`, `plan` / `apply` / `remove`. | `wpm-manifest` |
 | `wpm-cli` | binary `wpm` | Arguments, the printed plan, the question, exit codes. No logic of its own. | `wpm-core` |
 | `wpm-index` | binary | Planned. Finds repositories with the `wpm-package` topic, reads each `.wpm` and latest release, writes `index.json`. Runs in a scheduled GitHub Action. | `wpm-manifest` |
@@ -58,8 +58,13 @@ wpm-cli ──▶ wpm-core ──▶ wpm-manifest ◀── wpm-index
 1. `wpm-cli` reads the arguments and asks `wpm-core` for a plan.
 2. `plan()` asks the `Source` for the tag, the `.wpm` file and the release's files. It changes
    nothing.
+   The folder is `<wpm home>/apps/<name>`. `wpm-core` picks it, and nothing in the `.wpm` file has a say in it.
+   A package that wpm 0.1.1 put elsewhere moves there, and the plan holds both folders.
 3. `wpm-cli` prints the plan and asks.
 4. `apply()` downloads into `cache`, checks the size and the sha256, unpacks into `stage`, swaps
    the new version in, saves `installed.toml`, then runs the package's commands.
+
+Everything wpm writes is in one folder, `%LOCALAPPDATA%\wpm` or `WPM_HOME`: `apps` holds the packages, `bin` their
+commands, `cache` and `stage` what is on its way in, and `installed.toml` what is installed.
 
 What is taken from outside on the way has limits. They are all in `crates/core/src/limits.rs`.

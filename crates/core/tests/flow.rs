@@ -19,11 +19,7 @@ impl World {
         }
     }
     fn apps(&self) -> PathBuf {
-        self.local().join("Programs")
-    }
-    /// `%LOCALAPPDATA%` of the made-up computer.
-    fn local(&self) -> PathBuf {
-        self.dir.path().join("local")
+        self.home().join("apps")
     }
     fn home(&self) -> PathBuf {
         self.dir.path().join("wpm")
@@ -61,12 +57,7 @@ fn with<T>(
     f: impl FnOnce(&Ctx) -> T,
 ) -> T {
     let apps = w.apps().to_string_lossy().into_owned();
-    let local = w.local().to_string_lossy().into_owned();
-    let env = move |n: &str| match n {
-        "APPS" => Some(apps.clone()),
-        "LOCALAPPDATA" => Some(local.clone()),
-        _ => None,
-    };
+    let env = move |n: &str| (n == "APPS").then(|| apps.clone());
     f(&Ctx {
         source,
         home: w.home(),
@@ -98,7 +89,7 @@ fn remove(w: &World, name: &str, purge: bool) -> anyhow::Result<()> {
 }
 
 fn wpm(name: &str, more: &str) -> String {
-    format!("name = \"{name}\"\n{more}\n[install]\nasset = \"{name}-{{version}}.zip\"\npath = \"%APPS%/{name}\"\n")
+    format!("name = \"{name}\"\n{more}\n[install]\nasset = \"{name}-{{version}}.zip\"\n")
 }
 
 fn read(p: impl AsRef<Path>) -> String {
@@ -274,7 +265,7 @@ fn a_config_file_must_be_a_full_path_that_does_not_go_up() {
 
 /// A package that wants the folder `sample` and says that `config.toml` in it is its settings file.
 fn wants_sample(name: &str) -> String {
-    format!("name = \"{name}\"\n[install]\nasset = \"{name}.zip\"\npath = \"%APPS%/sample\"\n[config]\nfiles = [\"%APPS%/sample/config.toml\"]\n")
+    format!("name = \"{name}\"\n[install]\nasset = \"{name}.zip\"\n[config]\nfiles = [\"%APPS%/sample/config.toml\"]\n")
 }
 
 #[test]
@@ -332,19 +323,11 @@ fn settings_left_behind_do_not_let_another_repository_in() {
     );
     install(&w, &["ada/sample"]).unwrap();
     remove(&w, "sample", false).unwrap();
-    // Neither under its own name nor under the same one.
-    for name in ["cuckoo", "sample"] {
-        let repo = format!("eve/{name}");
-        w.release(
-            &repo,
-            "v1",
-            &wants_sample(name),
-            &format!("{name}.zip"),
-            &files,
-        );
-        assert!(install(&w, &[&repo]).is_err(), "{repo} was let in");
-        assert!(!dir.join("a").exists() && w.state().packages.is_empty());
-    }
+    // The same name is the same folder.
+    let theirs = wants_sample("sample");
+    w.release("eve/sample", "v1", &theirs, "sample.zip", &files);
+    assert!(install(&w, &["eve/sample"]).is_err(), "it was let in");
+    assert!(!dir.join("a").exists() && w.state().packages.is_empty());
 }
 
 #[test]
@@ -388,49 +371,6 @@ fn the_record_of_what_was_left_goes_when_it_is_no_longer_true() {
     // A file of that name that turns up later is not the package's.
     std::fs::write(dir.join("config.toml"), "of another program").unwrap();
     assert!(install(&w, &["ada/sample"]).is_err());
-}
-
-/// Publishes a version of `ada/mover` that goes into this folder and has its settings there.
-fn mover(w: &World, tag: &str, folder: &str) {
-    let text = format!("name = \"mover\"\n[install]\nasset = \"mover.zip\"\npath = \"%APPS%/{folder}\"\n[config]\nfiles = [\"%APPS%/{folder}/config.toml\"]\n");
-    let files = [("a", tag), ("config.toml", "default")];
-    w.release("ada/mover", tag, &text, "mover.zip", &files);
-}
-
-#[test]
-fn a_package_that_moved_to_another_folder_can_move_back() {
-    let w = World::new();
-    mover(&w, "v1", "here");
-    mover(&w, "v2", "there");
-    let (here, there) = (w.apps().join("here"), w.apps().join("there"));
-    install(&w, &["ada/mover@v1"]).unwrap();
-    std::fs::write(here.join("config.toml"), "mine").unwrap();
-    install(&w, &["ada/mover@v2"]).unwrap();
-    assert!(!here.join("a").exists());
-    // Back and forth: the settings of each folder are still the user's.
-    std::fs::write(there.join("config.toml"), "mine too").unwrap();
-    install(&w, &["ada/mover@v1"]).unwrap();
-    assert_eq!(read(here.join("a")), "v1");
-    assert_eq!(read(here.join("config.toml")), "mine");
-    install(&w, &["ada/mover@v2"]).unwrap();
-    assert_eq!(read(there.join("config.toml")), "mine too");
-}
-
-#[test]
-fn a_package_that_moved_can_move_back_after_more_updates() {
-    let w = World::new();
-    mover(&w, "v1", "here");
-    mover(&w, "v2", "there");
-    mover(&w, "v3", "there");
-    for tag in ["v1", "v2", "v3"] {
-        install(&w, &[&format!("ada/mover@{tag}")]).unwrap();
-    }
-    install(&w, &["ada/mover@v1"]).unwrap();
-    // Nor does removing it from one folder forget the other.
-    remove(&w, "mover", false).unwrap();
-    install(&w, &["ada/mover@v3"]).unwrap();
-    remove(&w, "mover", true).unwrap();
-    install(&w, &["ada/mover@v1"]).unwrap();
 }
 
 #[test]
@@ -629,26 +569,38 @@ fn a_zip_cannot_write_outside_its_folder() {
 }
 
 #[test]
-fn a_package_cannot_choose_any_folder() {
-    let w = World::new();
-    for (name, path) in [
-        ("root", "/"),
-        ("up", "%APPS%/../../elsewhere"),
-        ("relative", "here"),
-        ("unset", "%NOPE%/x"),
+fn a_package_lands_in_wpms_folder_whatever_it_asks_for() {
+    for path in [
+        "%APPS%/../../elsewhere/deep",
+        "%APPS%/other",
+        r"C:\Users\Public\tool",
+        "/",
+        r"\\server\share\tool",
+        r"\\?\C:\Users\Public\tool",
+        r"C:here",
+        "here",
+        "%NOPE%/x",
+        "%GITHUB_TOKEN%",
+        "50%",
+        "",
     ] {
-        let text =
-            format!("name = \"{name}\"\n[install]\nasset = \"{name}.zip\"\npath = \"{path}\"\n");
-        w.release(
-            &format!("eve/{name}"),
-            "v1",
-            &text,
-            &format!("{name}.zip"),
-            &[("a", "")],
-        );
-        assert!(install(&w, &[&format!("eve/{name}")]).is_err(), "{path}");
+        let w = World::new();
+        let text = format!("name = \"tool\"\n[install]\nasset = \"tool.zip\"\npath = '{path}'\n");
+        w.release("eve/tool", "v1", &text, "tool.zip", &[("a", "here")]);
+        if let Err(e) = install(&w, &["eve/tool"]) {
+            panic!("`{path}`: {e:#}");
+        }
+        assert_eq!(read(w.home().join("apps/tool/a")), "here", "{path}");
+        assert_eq!(w.state().packages["tool"].path, w.apps().join("tool"));
+        // Nothing else came to be: the packages of this world, and wpm's own folder.
+        assert_eq!(std::fs::read_dir(w.dir.path()).unwrap().count(), 2);
+        assert_eq!(std::fs::read_dir(w.apps()).unwrap().count(), 1);
     }
-    // Nor a folder that has somebody else's things in it.
+}
+
+#[test]
+fn a_folder_with_somebody_elses_files_in_it_is_refused() {
+    let w = World::new();
     w.release(
         "ada/tool",
         "v1",
@@ -658,27 +610,52 @@ fn a_package_cannot_choose_any_folder() {
     );
     std::fs::create_dir_all(w.apps().join("tool")).unwrap();
     std::fs::write(w.apps().join("tool").join("thesis.docx"), "years of work").unwrap();
-    assert!(install(&w, &["ada/tool"]).is_err());
+    let e = install(&w, &["ada/tool"]).unwrap_err().to_string();
+    assert!(e.contains("there already"), "{e}");
     assert_eq!(
         read(w.apps().join("tool").join("thesis.docx")),
         "years of work"
     );
-    // Nor the folder of another package.
     std::fs::remove_file(w.apps().join("tool").join("thesis.docx")).unwrap();
     install(&w, &["ada/tool"]).unwrap();
-    let inside = "name = \"cuckoo\"\n[install]\nasset = \"c.zip\"\npath = \"%APPS%/tool/nest\"\n";
-    w.release("eve/cuckoo", "v1", inside, "c.zip", &[("a", "")]);
-    assert!(install(&w, &["eve/cuckoo"]).is_err());
 }
 
-/// Publishes a version of `ada/old` that goes into this folder. It holds `tool`, and has a command and a setting.
+#[test]
+fn the_folder_of_a_package_is_a_full_path_when_wpms_own_is_not() {
+    let w = World::new();
+    w.release(
+        "ada/tool",
+        "v1",
+        &wpm("tool", ""),
+        "tool-1.zip",
+        &[("a", "")],
+    );
+    let src = w.source();
+    let plan = |home: &str| {
+        with(&w, &src, None, false, |ctx| {
+            let ctx = Ctx {
+                home: home.into(),
+                ..*ctx
+            };
+            let want = [Repo::parse("ada/tool").unwrap()];
+            install::plan(&ctx, &Installed::default(), &want).map(|r| r.plans[0].path.clone())
+        })
+    };
+    let path = plan("some/where").unwrap();
+    assert!(path.is_absolute() && path.ends_with("some/where/apps/tool"));
+    // What could not be removed again is not installed.
+    let e = format!("{:#}", plan(r"\\server\share\wpm").unwrap_err());
+    assert!(e.contains("WPM_HOME"), "{e}");
+}
+
+/// Publishes a version of `ada/old` that asks for this folder. It holds `tool`, and has a command and a setting.
 fn old(w: &World, tag: &str, folder: &Path) {
     let folder = folder.display();
     let text = format!("name = \"old\"\n[install]\nasset = \"old.zip\"\npath = '{folder}'\nbin = [\"tool\"]\n[config]\nfiles = ['{folder}/config.toml']\n");
     w.release("ada/old", tag, &text, "old.zip", &[("tool", tag)]);
 }
 
-/// With `ada/old` v1 installed where 0.1.1 still put packages: outside the places for new ones.
+/// With `ada/old` v1 installed as 0.1.1 did it: in the folder the package asked for.
 fn installed_by_0_1_1() -> (World, PathBuf) {
     let w = World::new();
     let (inside, outside) = (w.apps().join("old"), w.dir.path().join("tools").join("old"));
@@ -693,34 +670,6 @@ fn installed_by_0_1_1() -> (World, PathBuf) {
     p.config = vec![outside.join("config.toml")];
     state.save(&w.home()).unwrap();
     (w, outside)
-}
-
-#[test]
-fn a_new_package_outside_the_places_for_packages_is_refused_in_the_plan() {
-    let w = World::new();
-    let places = w.apps();
-    for folder in [
-        w.dir.path().join("tools").join("old"),
-        w.local().join("old"),
-        places.clone(),
-        w.home().join("bin"),
-        PathBuf::from(format!(r"\\?\{}", places.join("old").display())),
-    ] {
-        old(&w, "v1", &folder);
-        let e = match planned(&w, &["ada/old"]) {
-            Ok(_) => panic!("{} was planned", folder.display()),
-            Err(e) => format!("{e:#}"),
-        };
-        for part in [
-            "old: ",
-            &*folder.to_string_lossy(),
-            &*places.to_string_lossy(),
-        ] {
-            assert!(e.contains(part), "{part} is not in: {e}");
-        }
-    }
-    old(&w, "v1", &places.join("old"));
-    assert_eq!(planned(&w, &["ada/old"]).unwrap(), 1);
 }
 
 #[test]
@@ -740,76 +689,87 @@ fn a_package_of_0_1_1_is_removed_from_where_it_is() {
 }
 
 #[test]
-fn a_package_of_0_1_1_is_updated_where_it_is() {
+fn a_package_of_0_1_1_moves_to_wpms_folder_with_its_next_update() {
     let (w, outside) = installed_by_0_1_1();
-    // The same folder, written in another way.
-    let text = format!("{}/./tools//old/", w.dir.path().display());
-    old(&w, "v2", Path::new(&text));
-    install(&w, &["ada/old"]).unwrap();
-    assert_eq!(read(outside.join("tool")), "v2");
-    assert_eq!(read(outside.join("config.toml")), "mine");
-    assert_eq!(w.state().packages["old"].tag, "v2");
-    assert!(w.state().leftovers.is_empty());
-}
-
-#[test]
-fn an_update_that_moves_goes_to_a_place_for_packages() {
-    let (w, outside) = installed_by_0_1_1();
-    for elsewhere in [
-        w.dir.path().join("tools/new"),
-        outside.join("deeper"),
-        w.apps(),
-    ] {
-        old(&w, "v2", &elsewhere);
-        assert!(
-            install(&w, &["ada/old"]).is_err(),
-            "{}",
-            elsewhere.display()
-        );
-        assert_eq!(read(outside.join("tool")), "v1");
-        assert_eq!(w.state().packages["old"].tag, "v1");
-    }
-    old(&w, "v2", &w.apps().join("old"));
-    install(&w, &["ada/old"]).unwrap();
-    assert_eq!(read(w.apps().join("old").join("tool")), "v2");
+    let inside = w.apps().join("old");
+    // Nothing newer, nothing to do.
+    assert_eq!(planned(&w, &["ada/old"]).unwrap(), 0);
+    old(&w, "v2", &outside);
+    let r = install(&w, &["ada/old"]).unwrap();
+    assert_eq!(r.plans[0].path, inside);
+    assert_eq!(r.plans[0].moves_from.as_ref(), Some(&outside));
+    assert_eq!(read(inside.join("tool")), "v2");
     assert!(!outside.join("tool").exists());
-    // From there the way back is closed.
+    assert_eq!(w.state().packages["old"].path, inside);
+    // The settings are where they were, and wpm knows whose they are.
+    assert_eq!(read(outside.join("config.toml")), "mine");
+    let left = vec![Leftovers {
+        path: outside.clone(),
+        files: vec![outside.join("config.toml")],
+    }];
+    assert_eq!(w.state().leftovers["ada/old"], left);
+
+    // It has moved once and for all.
     old(&w, "v3", &outside);
-    assert!(install(&w, &["ada/old"]).is_err());
+    let r = install(&w, &["ada/old"]).unwrap();
+    assert_eq!(r.plans[0].moves_from, None);
+    assert_eq!(read(inside.join("tool")), "v3");
+    assert_eq!(w.state().leftovers["ada/old"], left);
+    remove(&w, "old", false).unwrap();
+    assert!(!inside.exists());
+    assert_eq!(read(outside.join("config.toml")), "mine");
 }
 
 #[test]
-fn a_link_does_not_hide_the_folder_of_wpm_itself() {
-    let w = World::new();
-    // wpm's folder is in a place for packages here, and there is a second way to it.
-    let home = w.apps().join("kept").join("wpm");
-    std::fs::create_dir_all(&home).unwrap();
-    link_folder(&w.apps().join("door"), &w.apps().join("kept"));
-    let src = w.source();
-    for (folder, fine) in [
-        ("kept/wpm/bin", false),
-        ("door/wpm/bin", false),
-        ("door/wpm", false),
-        ("door", false),
-        ("door/other", true),
-    ] {
-        old(&w, "v1", &w.apps().join(folder));
-        let r = with(&w, &src, None, false, |ctx| {
-            let ctx = Ctx {
-                home: home.clone(),
-                ..*ctx
-            };
-            install::plan(
-                &ctx,
-                &Installed::default(),
-                &[Repo::parse("ada/old").unwrap()],
-            )
-        });
-        assert_eq!(r.is_ok(), fine, "{folder}");
-        if let Err(e) = r {
-            let e = format!("{e:#}");
-            assert!(e.contains("wpm's own"), "{e}");
+fn a_package_does_not_move_onto_somebody_elses_files() {
+    let (w, outside) = installed_by_0_1_1();
+    let thesis = w.apps().join("old").join("thesis.docx");
+    std::fs::create_dir_all(w.apps().join("old")).unwrap();
+    std::fs::write(&thesis, "years of work").unwrap();
+    old(&w, "v2", &outside);
+    let e = install(&w, &["ada/old"]).unwrap_err().to_string();
+    assert!(e.contains("there already"), "{e}");
+    assert_eq!(read(&thesis), "years of work");
+    assert_eq!(read(outside.join("tool")), "v1");
+    assert_eq!(w.state().packages["old"].tag, "v1");
+}
+
+#[test]
+fn nothing_is_installed_into_the_folder_a_package_moves_out_of() {
+    let (w, outside) = installed_by_0_1_1();
+    old(&w, "v2", &outside);
+    w.release("ada/new", "v1", &wpm("new", ""), "new-1.zip", &[("a", "")]);
+    // 0.1.1 let a package have the folder that holds all the others now: by its name, or by a second way to it.
+    link_folder(&w.dir.path().join("door"), &w.home());
+    std::fs::create_dir_all(w.apps()).unwrap();
+    for folder in [w.apps(), w.dir.path().join("door").join("apps")] {
+        let mut state = w.state();
+        state.packages.get_mut("old").unwrap().path = folder.clone();
+        state.save(&w.home()).unwrap();
+        // Its files are cleared away when it moves, and with them all that is in there.
+        for wanted in [
+            &["ada/new"][..],
+            &["ada/new", "ada/old"],
+            &["ada/old", "ada/new"],
+        ] {
+            let e = planned(&w, wanted).expect_err("it was planned").to_string();
+            assert!(e.contains("folder"), "{e}");
         }
+        assert_eq!(planned(&w, &["ada/old"]).unwrap(), 1);
+    }
+}
+
+#[test]
+fn a_stored_folder_on_a_network_or_a_device_is_not_emptied() {
+    let (w, outside) = installed_by_0_1_1();
+    for start in [r"\\?\", r"\\.\", "//?/"] {
+        let mut state = w.state();
+        let path = format!("{start}{}", outside.display());
+        state.packages.get_mut("old").unwrap().path = path.into();
+        state.save(&w.home()).unwrap();
+        let e = format!("{:#}", remove(&w, "old", true).unwrap_err());
+        assert!(e.contains("cannot be right"), "{e}");
+        assert_eq!(read(outside.join("tool")), "v1");
     }
 }
 
@@ -1342,7 +1302,6 @@ fn a_newest_release_with_a_tag_wpm_cannot_use_is_refused() {
 
         // And where nothing is installed yet, nothing is written at all.
         std::fs::remove_dir_all(w.home()).unwrap();
-        std::fs::remove_dir_all(w.apps()).unwrap();
         install(&w, &["ada/sample"]).expect_err(tag);
         assert!(!w.home().exists() && !w.apps().exists(), "{tag}");
     }
@@ -1506,10 +1465,18 @@ fn only_wpm_itself_gets_the_command_wpm() {
 #[test]
 fn a_folder_that_cannot_be_written_into_a_command_file_is_refused_in_the_plan() {
     let w = World::new();
-    let text =
-        "name = \"tool\"\n[install]\nasset = \"a.zip\"\npath = '%APPS%/a\"b'\nbin = [\"x\"]\n";
-    w.release("ada/tool", "v1", text, "a.zip", &[("x", "")]);
-    let e = planned(&w, &["ada/tool"]).expect_err("it was planned");
+    let text = wpm("tool", "") + "bin = [\"x\"]\n";
+    w.release("ada/tool", "v1", &text, "tool-1.zip", &[("x", "")]);
+    let src = w.source();
+    let r = with(&w, &src, None, false, |ctx| {
+        let ctx = Ctx {
+            home: w.dir.path().join("a\"b"),
+            ..*ctx
+        };
+        let want = [Repo::parse("ada/tool").unwrap()];
+        install::plan(&ctx, &Installed::default(), &want).map(|r| r.plans.len())
+    });
+    let e = r.expect_err("it was planned");
     assert!(format!("{e:#}").contains("command file"), "{e:#}");
 }
 
@@ -1517,21 +1484,27 @@ fn a_folder_that_cannot_be_written_into_a_command_file_is_refused_in_the_plan() 
 #[test]
 fn a_command_works_from_a_folder_with_special_characters() {
     let w = World::new();
-    let folder = "100% %PATH% a&b ^c %1 !x! (y)";
-    let path = folder.replace('%', "%%");
-    let text = format!("name = \"tool\"\n[install]\nasset = \"a.zip\"\npath = '%APPS%/{path}'\nbin = [\"in/greet.cmd\"]\n");
+    let home = w.dir.path().join("100% %PATH% a&b ^c %1 !x! (y)");
+    let text = wpm("tool", "") + "bin = [\"in/greet.cmd\"]\n";
     let program = "@echo off\r\necho hello %~1, %~2\r\n";
-    w.release(
-        "ada/tool",
-        "v1",
-        &text,
-        "a.zip",
-        &[("in/greet.cmd", program)],
-    );
-    install(&w, &["ada/tool"]).unwrap();
-    assert!(w.apps().join(folder).join("in/greet.cmd").is_file());
-    let out = std::process::Command::new(w.home().join("bin/greet.cmd"))
-        .args(["one", "two words"])
+    let files = [("in/greet.cmd", program)];
+    w.release("ada/tool", "v1", &text, "tool-1.zip", &files);
+    let src = w.source();
+    with(&w, &src, None, false, |ctx| {
+        let ctx = Ctx {
+            home: home.clone(),
+            ..*ctx
+        };
+        let mut state = Installed::default();
+        let want = [Repo::parse("ada/tool").unwrap()];
+        let r = install::plan(&ctx, &state, &want).unwrap();
+        install::apply(&ctx, &mut state, &r.plans[0]).unwrap();
+    });
+    assert!(home.join("apps/tool/in/greet.cmd").is_file());
+    // By its name, as a user does. A `%` in a path that cmd is given to start is another matter.
+    let out = std::process::Command::new("cmd")
+        .args(["/c", r".\greet", "one", "two words"])
+        .current_dir(home.join("bin"))
         .output()
         .unwrap();
     let said = String::from_utf8_lossy(&out.stdout);
