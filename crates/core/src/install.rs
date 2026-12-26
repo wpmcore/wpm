@@ -15,6 +15,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+/// Where wpm itself comes from.
+const OWN_REPO: &str = "wpmcore/wpm";
+
 pub struct Ctx<'a> {
     pub source: &'a dyn Source,
     /// wpm's own folder.
@@ -241,7 +244,16 @@ fn resolve(
     if !own && path.is_dir() && !only(&path, &left) {
         bail!("{name} wants to be installed into {}, which is there already and has things in it that wpm has not written down as left by {id}. Move them away first.", path.display());
     }
-    let shims = m.install.bin.iter().map(|b| shim_name(b)).collect();
+    let mut shims = vec![];
+    for b in &m.install.bin {
+        // With any ending: `wpm.exe.cmd` would be what starts when somebody types `wpm.exe`.
+        let command = paths::command(b)?;
+        if command.split('.').next() == Some("wpm") && id != OWN_REPO {
+            bail!("{id} wants the command {command}, and the command wpm, with any ending, belongs to {OWN_REPO} alone");
+        }
+        shim_text(&path.join(b), cfg!(windows)).with_context(|| format!("{name}: install.bin"))?;
+        shims.push(shim_name(b)?);
+    }
 
     above.push(id);
     for d in &m.depends {
@@ -497,8 +509,17 @@ fn retire(ctx: &Ctx, name: &str, p: &Package, keep: &[PathBuf]) -> Result<()> {
             )),
         }
     }
+    let bin = ctx.home.join("bin");
     for s in &p.shims {
-        let _ = std::fs::remove_file(ctx.home.join("bin").join(s));
+        // Read from the same file: a name that leads out of the folder would delete somebody else's file.
+        if paths::is_shim(s) {
+            let _ = std::fs::remove_file(bin.join(s));
+        } else {
+            (ctx.say)(&format!(
+                "Warning: `{s}` is written down as a command file of {name}, and wpm gives no file such a name. It is not deleted. If it is in {}, delete it yourself.",
+                bin.display()
+            ));
+        }
     }
     if p.path.is_dir()
         && wipe(&p.path, keep).with_context(|| {
@@ -581,32 +602,39 @@ fn sha256(file: &Path) -> Result<String> {
     }
 }
 
-/// The command a program gets: its name without the folders and the ending.
-fn shim_name(bin: &str) -> String {
-    let stem = Path::new(bin)
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    if cfg!(windows) {
-        format!("{stem}.cmd")
+/// The name of the command file a program gets.
+///
+/// There is no list of the commands of Windows to refuse. wpm's `bin` folder comes last on the `PATH`, so a
+/// command file in it cannot hide one of them.
+fn shim_name(bin: &str) -> Result<String> {
+    let command = paths::command(bin)?;
+    Ok(if cfg!(windows) {
+        format!("{command}.cmd")
     } else {
-        stem
+        command
+    })
+}
+
+/// What is written into a command file: it starts this program and passes on what it was given.
+fn shim_text(program: &Path, windows: bool) -> Result<String> {
+    let program = program.to_string_lossy();
+    if program.contains(|c: char| c == '"' || c.is_control()) {
+        bail!("`{program}` cannot be written into a command file: it holds a quote or a control character");
     }
+    Ok(if windows {
+        // Between quotes `&`, `^` and spaces are plain text to cmd. Only `%` is not, and two stand for one.
+        let program = program.replace('%', "%%");
+        format!("@echo off\r\n\"{program}\" %*\r\n")
+    } else {
+        format!("#!/bin/sh\nexec \"{program}\" \"$@\"\n")
+    })
 }
 
 fn write_shim(shim: &Path, program: &Path) -> Result<()> {
-    #[cfg(windows)]
-    std::fs::write(
-        shim,
-        format!("@echo off\r\n\"{}\" %*\r\n", program.display()),
-    )?;
+    std::fs::write(shim, shim_text(program, cfg!(windows))?)?;
     #[cfg(not(windows))]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::write(
-            shim,
-            format!("#!/bin/sh\nexec \"{}\" \"$@\"\n", program.display()),
-        )?;
         std::fs::set_permissions(shim, std::fs::Permissions::from_mode(0o755))?;
     }
     Ok(())
@@ -666,7 +694,25 @@ mod tests {
         assert_eq!(size(0), "size unknown");
         assert_eq!(size(10), "1 KB");
         assert_eq!(size(5 * 1024 * 1024 + 1), "5.0 MB");
-        assert!(shim_name("bin/Sample.exe").starts_with("sample"));
+        assert!(shim_name("bin/Sample.exe").unwrap().starts_with("sample"));
+    }
+
+    #[test]
+    fn a_percent_sign_in_a_path_is_only_a_percent_sign_in_a_command_file() {
+        let text = |p: &str| shim_text(Path::new(p), true);
+        assert_eq!(
+            text(r"C:\100% %PATH% a&b^c\x.exe").unwrap(),
+            "@echo off\r\n\"C:\\100%% %%PATH%% a&b^c\\x.exe\" %*\r\n"
+        );
+        for bad in [
+            "C:\\a\"b\\x.exe",
+            "C:\\a\r\ndel\\x.exe",
+            "C:\\a\u{1b}\\x.exe",
+        ] {
+            for windows in [true, false] {
+                assert!(shim_text(Path::new(bad), windows).is_err(), "{bad:?}");
+            }
+        }
     }
 
     #[test]

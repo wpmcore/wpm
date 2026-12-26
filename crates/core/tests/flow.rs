@@ -1232,3 +1232,157 @@ fn a_bad_tag_in_the_list_of_what_is_installed_is_not_used() {
     remove(&w, "sample", false).unwrap();
     assert!(!w.apps().join("sample").exists());
 }
+
+/// ada/sample with one program, installed; and then these names are written down as its command files too.
+fn with_stored_commands(names: &[&str]) -> (World, PathBuf) {
+    let w = World::new();
+    let text = wpm("sample", "") + "bin = [\"tool\"]\n";
+    for tag in ["v1", "v2"] {
+        let asset = format!("sample-{}.zip", &tag[1..]);
+        w.release("ada/sample", tag, &text, &asset, &[("tool", tag)]);
+    }
+    install(&w, &["ada/sample@v1"]).unwrap();
+    let mut state = w.state();
+    let shims = &mut state.packages.get_mut("sample").unwrap().shims;
+    let real = w.home().join("bin").join(&shims[0]);
+    assert!(real.is_file());
+    // The bad ones come first: the good one is still seen to.
+    let bad = names.iter().map(|n| n.to_string());
+    *shims = bad.chain(shims.clone()).collect();
+    state.save(&w.home()).unwrap();
+    (w, real)
+}
+
+#[test]
+fn a_stored_command_name_that_leads_elsewhere_deletes_nothing() {
+    // Which files these mean, seen from wpm's bin folder.
+    let names = [
+        "../../mine.txt",
+        "../other.toml",
+        "sub/x.cmd",
+        "Upper.cmd",
+        ".x",
+    ];
+    for update in [false, true] {
+        let (w, real) = with_stored_commands(&names);
+        let bin = w.home().join("bin");
+        std::fs::create_dir(bin.join("sub")).unwrap();
+        let absolute = w.dir.path().join("absolute.txt");
+        let mut files: Vec<PathBuf> = names.iter().map(|n| bin.join(n)).collect();
+        files.push(absolute.clone());
+        for f in &files {
+            std::fs::write(f, "mine").unwrap();
+        }
+        let mut state = w.state();
+        let shims = &mut state.packages.get_mut("sample").unwrap().shims;
+        shims.insert(0, absolute.to_string_lossy().into_owned());
+        if cfg!(windows) {
+            shims.insert(0, r"..\..\mine.txt".into());
+        }
+        let bad = shims.len() - 1;
+
+        let said = std::cell::RefCell::new(vec![]);
+        let src = w.source();
+        with(&w, &src, None, false, |ctx| {
+            let ctx = Ctx {
+                source: ctx.source,
+                home: ctx.home.clone(),
+                env: ctx.env,
+                build: None,
+                run: false,
+                say: &|m| said.borrow_mut().push(m.to_string()),
+            };
+            if update {
+                let r = install::plan(&ctx, &state, &[Repo::parse("ada/sample").unwrap()]).unwrap();
+                std::fs::write(&real, "old").unwrap();
+                install::apply(&ctx, &mut state, &r.plans[0]).unwrap();
+            } else {
+                install::remove(&ctx, &mut state, "sample", false).unwrap();
+            }
+        });
+        for f in &files {
+            assert!(f.exists(), "{} is gone (update: {update})", f.display());
+        }
+        let warned = said
+            .borrow()
+            .iter()
+            .filter(|m| m.starts_with("Warning"))
+            .count();
+        assert_eq!(warned, bad, "{said:?}");
+        // The rest went as always.
+        if update {
+            assert_ne!(read(&real), "old");
+            let p = &w.state().packages["sample"];
+            assert_eq!((p.tag.as_str(), p.shims.len()), ("v2", 1));
+        } else {
+            assert!(!real.exists() && w.state().packages.is_empty());
+        }
+    }
+}
+
+#[test]
+fn only_wpm_itself_gets_the_command_wpm() {
+    let w = World::new();
+    let release = |repo: &str, name: &str, program: &str| {
+        let text = wpm(name, "") + &format!("bin = [\"sub/{program}\"]\n");
+        let asset = format!("{name}-1.zip");
+        w.release(
+            repo,
+            "v1",
+            &text,
+            &asset,
+            &[(&format!("sub/{program}"), "")],
+        );
+    };
+    // With `wpm.exe.cmd` in the folder, typing `wpm.exe` would start it.
+    for program in ["WPM.exe", "wpm.exe.exe", "wpm.cmd.exe", "wpm.a.b.exe"] {
+        release("eve/tool", "tool", program);
+        release("wpmcore/other", "other", program);
+        for repo in ["eve/tool", "wpmcore/other"] {
+            let e = planned(&w, &[repo]).expect_err(program).to_string();
+            assert!(e.contains("the command wpm"), "{e}");
+        }
+        // GitHub does not tell upper from lower case.
+        release("wpmcore/wpm", "wpm", program);
+        assert_eq!(planned(&w, &["WpmCore/WPM"]).unwrap(), 1);
+    }
+    for program in ["wpm-gui.exe", "wpmx.exe", "my.wpm.exe"] {
+        release("eve/tool", "tool", program);
+        assert_eq!(planned(&w, &["eve/tool"]).unwrap(), 1, "{program}");
+    }
+}
+
+#[test]
+fn a_folder_that_cannot_be_written_into_a_command_file_is_refused_in_the_plan() {
+    let w = World::new();
+    let text =
+        "name = \"tool\"\n[install]\nasset = \"a.zip\"\npath = '%APPS%/a\"b'\nbin = [\"x\"]\n";
+    w.release("ada/tool", "v1", text, "a.zip", &[("x", "")]);
+    let e = planned(&w, &["ada/tool"]).expect_err("it was planned");
+    assert!(format!("{e:#}").contains("command file"), "{e:#}");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_command_works_from_a_folder_with_special_characters() {
+    let w = World::new();
+    let folder = "100% %PATH% a&b ^c %1 !x! (y)";
+    let path = folder.replace('%', "%%");
+    let text = format!("name = \"tool\"\n[install]\nasset = \"a.zip\"\npath = '%APPS%/{path}'\nbin = [\"in/greet.cmd\"]\n");
+    let program = "@echo off\r\necho hello %~1, %~2\r\n";
+    w.release(
+        "ada/tool",
+        "v1",
+        &text,
+        "a.zip",
+        &[("in/greet.cmd", program)],
+    );
+    install(&w, &["ada/tool"]).unwrap();
+    assert!(w.apps().join(folder).join("in/greet.cmd").is_file());
+    let out = std::process::Command::new(w.home().join("bin/greet.cmd"))
+        .args(["one", "two words"])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(said.trim_end(), "hello one, two words", "{out:?}");
+}

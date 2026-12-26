@@ -76,7 +76,7 @@ files = ["%LOCALAPPDATA%\\Sample\\config.toml"]
 | `install.asset` | The file of the release to take. `{version}` is the tag without a leading `v`, `{tag}` the tag as it is. A `.zip` is unpacked; anything else is put into the folder as it is. |
 | `install.path` | The folder it goes into. `%NAME%` is filled in from the environment, except `GITHUB_TOKEN` and `GH_TOKEN`, which no package gets to see. It must be a full path at least two folders deep. |
 | `install.strip` | How many leading folders of the zip to leave out. |
-| `install.bin` | Programs inside the package that get a command of their own, in wpm's `bin` folder. |
+| `install.bin` | Programs inside the package that get a command of their own, in wpm's `bin` folder. The command is the program's name in lower case, without its folders and ending. That must be 1 to 64 letters (a to z), digits, `.`, `-` or `_`; it cannot begin with `.` or `-`, hold `..`, or be a device name of Windows such as `nul`. No two programs of a package can get the same command, and only wpm itself gets `wpm`, with any ending. |
 | `install.run` | A command that sets the package up. wpm waits for it. |
 | `install.start` | A command that starts the package. It is left running. |
 | `remove.run` | A command that undoes what the package did to the system (quit, unregister, restore), run before its files go. |
@@ -134,7 +134,7 @@ its commands run as you. wpm shows you what they are; whether to trust the repos
 | | |
 |---|---|
 | `%LOCALAPPDATA%\wpm\installed.toml` | what is installed, and which settings packages left behind |
-| `%LOCALAPPDATA%\wpm\bin` | the commands of packages; put it on your `PATH` |
+| `%LOCALAPPDATA%\wpm\bin` | the commands of packages; put it at the end of your `PATH`. Placed first, a package's command can hide a command of Windows |
 | `WPM_HOME` | another folder for both of these |
 | `GITHUB_TOKEN` or `GH_TOKEN` | lets GitHub answer more often than 60 times an hour. It is sent to `api.github.com` only, and the commands of packages do not get it |
 

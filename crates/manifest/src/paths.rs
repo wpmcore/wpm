@@ -118,9 +118,99 @@ pub fn inside(text: &str) -> Result<&Path> {
     Ok(Path::new(text))
 }
 
+/// Whether this can be the name of a command file in wpm's `bin` folder, with its `.cmd` or without. Such a name
+/// is one part of a path and leads nowhere else, so that a file of this name can be written and deleted there.
+pub fn is_shim(name: &str) -> bool {
+    const DEVICES: [&str; 4] = ["con", "prn", "aux", "nul"];
+    let stem = name.strip_suffix(".cmd").unwrap_or(name);
+    // To Windows `nul.txt` is `nul` too.
+    let first = stem.split('.').next().unwrap_or(stem);
+    let port = ["com", "lpt"]
+        .iter()
+        .filter_map(|p| first.strip_prefix(p))
+        .any(|n| matches!(n.as_bytes(), [b'1'..=b'9']));
+    (1..=64).contains(&stem.len())
+        && stem
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-' | '_'))
+        && !stem.starts_with(['.', '-'])
+        && !stem.contains("..")
+        && !DEVICES.contains(&first)
+        && !port
+}
+
+/// The command a program of a package gets: its name in lower case, without the folders and the ending.
+pub fn command(program: &str) -> Result<String> {
+    let file = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let stem = Path::new(file).file_stem().unwrap_or_default();
+    let name = stem.to_string_lossy().to_lowercase();
+    if !is_shim(&name) {
+        bail!("`{program}` cannot get a command: without its ending, the name must be 1 to 64 letters (a to z), digits, `.`, `-` or `_`, not begin with `.` or `-`, not hold `..`, and not be a device of Windows such as `nul`");
+    }
+    Ok(name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_name_of_a_command_file_is_short_and_plain() {
+        let long = "a".repeat(64);
+        for good in [
+            "tool",
+            "7z",
+            "_x",
+            "a.b-c_d",
+            "x.cmd.cmd",
+            "console",
+            "com10",
+            "nul-x",
+            &long,
+        ] {
+            assert!(is_shim(good), "{good}");
+            assert!(is_shim(&format!("{good}.cmd")), "{good}.cmd");
+        }
+        let too_long = "a".repeat(65);
+        for bad in [
+            "",
+            ".",
+            "..",
+            ".x",
+            "-x",
+            "a..b",
+            "../x",
+            "a/b",
+            r"a\b",
+            r"..\..\x",
+            "/x",
+            "c:x",
+            "x:stream",
+            "Tool",
+            "my tool",
+            "größe",
+            "a%b",
+            "a&b",
+            "a^b",
+            "a\"b",
+            "a\nb",
+            "a\u{202e}",
+            "con",
+            "prn",
+            "aux",
+            "nul",
+            "com1",
+            "com9",
+            "lpt1",
+            "lpt9",
+            "nul.txt",
+            "con.a.b",
+            &too_long,
+        ] {
+            assert!(!is_shim(bad), "{bad}");
+            assert!(!is_shim(&format!("{bad}.cmd")), "{bad}.cmd");
+        }
+    }
 
     fn env(name: &str) -> Option<String> {
         match name {

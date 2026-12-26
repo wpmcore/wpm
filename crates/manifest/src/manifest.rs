@@ -2,6 +2,7 @@
 use crate::{paths, text};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
 /// The name of the file at the root of a repository that makes it a package.
 pub const FILE: &str = ".wpm";
@@ -97,8 +98,14 @@ impl Manifest {
         if self.install.path.trim().is_empty() {
             bail!("install.path is empty");
         }
+        let mut commands: BTreeMap<String, &String> = BTreeMap::new();
         for b in &self.install.bin {
             paths::inside(b).context("install.bin")?;
+            let command = paths::command(b).context("install.bin")?;
+            if let Some(other) = commands.get(&command) {
+                bail!("install.bin: `{other}` and `{b}` would both get the command {command}");
+            }
+            commands.insert(command, b);
         }
         for (key, c) in [
             ("install.run", &self.install.run),
@@ -536,6 +543,50 @@ start = "sample.exe""#;
             "a/b@../../x",
         ] {
             assert!(Repo::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_program_whose_command_would_have_a_bad_name_is_refused() {
+        let parse = |bin: &str| {
+            let text = format!(
+                "name = \"x\"\n[install]\nasset = \"x.zip\"\npath = \"%X%/x\"\nbin = ['{bin}']\n"
+            );
+            Manifest::parse(&text)
+        };
+        for good in ["tool.exe", "bin/Tool.EXE", "a b/größe/x.exe", "tool"] {
+            parse(good).unwrap();
+        }
+        for bad in [
+            "my tool.exe",
+            "größe.exe",
+            "bin/NUL.exe",
+            ".hidden.exe",
+            "a%b.exe",
+        ] {
+            let e = format!("{:#}", parse(bad).expect_err(bad));
+            assert!(e.contains("install.bin") && e.contains(bad), "{e}");
+        }
+    }
+
+    #[test]
+    fn two_programs_with_one_command_are_refused() {
+        let parse = |bin: &str| {
+            let text = format!(
+                "name = \"x\"\n[install]\nasset = \"x.zip\"\npath = \"%X%/x\"\nbin = [{bin}]\n"
+            );
+            Manifest::parse(&text)
+        };
+        parse("'a/run.exe', 'b/walk.exe', 'run.x.exe'").unwrap();
+        for (one, two) in [
+            ("a/run.exe", "b/run.exe"),
+            ("run.exe", "RUN.cmd"),
+            ("run", "run"),
+        ] {
+            let list = format!("'other.exe', '{one}', 'more.exe', '{two}'");
+            let e = format!("{:#}", parse(&list).expect_err(one));
+            assert!(e.contains("install.bin"), "{e}");
+            assert!(e.contains(&format!("`{one}` and `{two}`")), "{e}");
         }
     }
 

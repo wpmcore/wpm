@@ -20,3 +20,7 @@
 - A release whose tag holds anything but ASCII letters, digits, `.`, `-`, `_` and `+`, begins with `.` or `-`, or is
   longer than 64 characters is refused. A package installed from such a release shows `(unknown)` as its version;
   it can be updated and removed as before.
+- The name of a program in `install.bin` has to make a plain command name (see the README), no two programs of a
+  package can make the same one, and no other package can take the command `wpm`. A command works from a folder
+  with a `%` in its name.
+- `wpm remove` and `wpm update` delete command files in wpm's own `bin` folder only, whatever `installed.toml` says.
