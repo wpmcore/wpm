@@ -93,7 +93,7 @@ fn source() -> Result<Box<dyn Source>> {
     Ok(match system_env("WPM_SOURCE") {
         Some(dir) => Box::new(Folder(dir.into())),
         None => Box::new(GitHub::new(
-            system_env("GITHUB_TOKEN").or_else(|| system_env("GH_TOKEN")),
+            paths::TOKEN_VARIABLES.iter().find_map(|n| system_env(n)),
         )?),
     })
 }

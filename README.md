@@ -71,7 +71,7 @@ files = ["%LOCALAPPDATA%\\Sample\\config.toml"]
 | `provides` | Roles only one installed package can fill. Two packages that are both a `taskbar` cannot be installed together. |
 | `depends` | Other packages it needs, as `owner/repo`. They are installed first, and cannot be removed while it is there. |
 | `install.asset` | The file of the release to take. `{version}` is the tag without a leading `v`, `{tag}` the tag as it is. A `.zip` is unpacked; anything else is put into the folder as it is. |
-| `install.path` | The folder it goes into. `%NAME%` is filled in from the environment. It must be a full path at least two folders deep. |
+| `install.path` | The folder it goes into. `%NAME%` is filled in from the environment, except `GITHUB_TOKEN` and `GH_TOKEN`, which no package gets to see. It must be a full path at least two folders deep. |
 | `install.strip` | How many leading folders of the zip to leave out. |
 | `install.bin` | Programs inside the package that get a command of their own, in wpm's `bin` folder. |
 | `install.run` | A command that sets the package up. wpm waits for it. |
@@ -120,7 +120,7 @@ its commands run as you. wpm shows you what they are; whether to trust the repos
 | `%LOCALAPPDATA%\wpm\installed.toml` | what is installed, and which settings packages left behind |
 | `%LOCALAPPDATA%\wpm\bin` | the commands of packages; put it on your `PATH` |
 | `WPM_HOME` | another folder for both of these |
-| `GITHUB_TOKEN` | lets GitHub answer more often than 60 times an hour |
+| `GITHUB_TOKEN` or `GH_TOKEN` | lets GitHub answer more often than 60 times an hour. It is sent to `api.github.com` only, and the commands of packages do not get it |
 
 ## Not yet
 

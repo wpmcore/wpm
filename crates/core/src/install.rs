@@ -602,12 +602,26 @@ fn write_shim(shim: &Path, program: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Runs a command of a package in its folder. A program that is in the folder is that one.
+/// Runs a command of a package in its folder.
 /// Waited for: `true` when it ended well. Not waited for: `true` when it started.
 fn command(ctx: &Ctx, line: &str, dir: &Path, wait: bool) -> Result<bool> {
     if !ctx.run {
         return Ok(true);
     }
+    let mut c = prepare(ctx, line, dir)?;
+    if wait {
+        Ok(c.status()?.success())
+    } else {
+        c.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        Ok(true)
+    }
+}
+
+/// A command of a package, ready to be started. A program that is in the folder is that one.
+fn prepare(ctx: &Ctx, line: &str, dir: &Path) -> Result<Command> {
     let words = manifest::words(&paths::expand(line, ctx.env)?)?;
     let Some((program, args)) = words.split_first() else {
         bail!("the command is empty")
@@ -619,15 +633,10 @@ fn command(ctx: &Ctx, line: &str, dir: &Path, wait: bool) -> Result<bool> {
         program.as_ref()
     });
     c.args(args).current_dir(dir).env("WPM_PACKAGE_DIR", dir);
-    if wait {
-        Ok(c.status()?.success())
-    } else {
-        c.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        Ok(true)
+    for name in paths::TOKEN_VARIABLES {
+        c.env_remove(name);
     }
+    Ok(c)
 }
 
 pub fn size(bytes: u64) -> String {
@@ -648,6 +657,26 @@ mod tests {
         assert_eq!(size(10), "1 KB");
         assert_eq!(size(5 * 1024 * 1024 + 1), "5.0 MB");
         assert!(shim_name("bin/Sample.exe").starts_with("sample"));
+    }
+
+    #[test]
+    fn a_command_is_started_without_the_token() {
+        let ctx = Ctx {
+            source: &crate::source::Folder("none".into()),
+            home: "none".into(),
+            env: &|_| None,
+            build: None,
+            run: true,
+            say: &|_| {},
+        };
+        let c = prepare(&ctx, "tool.exe --setup", Path::new("folder")).unwrap();
+        for name in paths::TOKEN_VARIABLES {
+            // `None` is a variable that is taken away; one that is not in the list is passed on.
+            assert!(
+                c.get_envs().any(|(n, v)| n == name && v.is_none()),
+                "{name} is passed on"
+            );
+        }
     }
 
     #[test]

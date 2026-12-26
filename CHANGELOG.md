@@ -10,3 +10,7 @@
   now refused. The error names the key.
 - Errors about a `.wpm` or an `installed.toml` that cannot be read are one line, with the number of the line
   at fault.
+- `GITHUB_TOKEN` and `GH_TOKEN` stay with wpm: the commands of a package do not get them, using
+  `%GITHUB_TOKEN%` or `%GH_TOKEN%` in a `.wpm` is an error, a redirect away from `api.github.com` goes without
+  the token, and a token with a line break in it is no longer shown in an error.
+- A redirect to an address that is not https is refused.

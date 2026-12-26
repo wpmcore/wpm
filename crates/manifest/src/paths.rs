@@ -9,6 +9,9 @@ pub fn system_env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
+/// The variables wpm takes the user's GitHub token from, the first that is set. No package gets to see them.
+pub const TOKEN_VARIABLES: [&str; 2] = ["GITHUB_TOKEN", "GH_TOKEN"];
+
 /// The folder for the list of what is installed, the downloads and the shims.
 pub fn home(env: Env) -> Result<PathBuf> {
     if let Some(h) = env("WPM_HOME") {
@@ -26,9 +29,24 @@ pub fn home(env: Env) -> Result<PathBuf> {
     }
 }
 
+/// Refuses text of a package that asks for the user's token: filled in, it would carry the token off.
+pub fn no_token(text: &str) -> Result<()> {
+    // Cut at each percent sign, every second piece is a name. The last piece has no sign after it.
+    let pieces: Vec<&str> = text.split('%').collect();
+    let names = pieces[..pieces.len() - 1].iter().skip(1).step_by(2);
+    for name in names {
+        if TOKEN_VARIABLES.iter().any(|t| t.eq_ignore_ascii_case(name)) {
+            bail!("`{text}`: the variable %{name}% holds a secret, and no package gets to use it");
+        }
+    }
+    Ok(())
+}
+
 /// Replaces `%NAME%` with the value of the variable. `%%` is a percent sign.
 /// A variable that is not set is an error: a path with a hole in it leads somewhere else.
+/// So is one that holds the user's token.
 pub fn expand(text: &str, env: Env) -> Result<String> {
+    no_token(text)?;
     let mut out = String::new();
     let mut rest = text;
     while let Some(at) = rest.find('%') {
@@ -129,6 +147,24 @@ mod tests {
     fn a_hole_in_a_path_is_an_error() {
         assert!(expand(r"%NOPE%\x", &env).is_err());
         assert!(expand("50% done", &env).is_err());
+    }
+
+    #[test]
+    fn a_token_is_not_filled_in() {
+        // As Windows does it: the name is found however it is written.
+        let env = |n: &str| {
+            let n = n.to_uppercase();
+            TOKEN_VARIABLES
+                .contains(&n.as_str())
+                .then(|| "ghp_madeUp".to_string())
+        };
+        for name in ["GITHUB_TOKEN", "GH_TOKEN", "github_token", "Gh_Token"] {
+            let Err(e) = expand(&format!("tool.exe %{name}%"), &env) else {
+                panic!("%{name}% was filled in")
+            };
+            let e = format!("{e:#}");
+            assert!(e.contains(name) && !e.contains("ghp_madeUp"), "{e}");
+        }
     }
 
     #[test]

@@ -100,13 +100,17 @@ impl Manifest {
         for b in &self.install.bin {
             paths::inside(b).context("install.bin")?;
         }
-        for c in [&self.install.run, &self.install.start, &self.remove.run]
-            .into_iter()
-            .flatten()
-        {
+        for (key, c) in [
+            ("install.run", &self.install.run),
+            ("install.start", &self.install.start),
+            ("remove.run", &self.remove.run),
+        ] {
+            let Some(c) = c else { continue };
             if words(c)?.is_empty() {
                 bail!("a command is empty");
             }
+            // Filled in only when it runs, which is after the package is installed. That is late to say no.
+            paths::no_token(c).context(key)?;
         }
         Ok(())
     }
@@ -442,6 +446,35 @@ start = "sample.exe""#;
         }
         let depends = "provides = [\"taskbar\"]\ndepends = [\"a/b\\u0007\"]";
         refused("provides = [\"taskbar\"]", depends, "depends");
+    }
+
+    #[test]
+    fn a_command_that_names_the_token_is_refused() {
+        let with = |key: &str, command: &str| {
+            let (table, key) = key.split_once('.').unwrap();
+            let mut text = "name = \"x\"\n[install]\nasset = \"x.exe\"\npath = \"y\"\n".to_string();
+            if table != "install" {
+                text += &format!("[{table}]\n");
+            }
+            Manifest::parse(&format!("{text}{key} = \"{command}\"\n"))
+        };
+        for key in ["install.run", "install.start", "remove.run"] {
+            for name in ["%GITHUB_TOKEN%", "%GH_TOKEN%", "%gh_Token%"] {
+                let Err(e) = with(key, &format!("x.exe %HOME% --with={name}")) else {
+                    panic!("{key} with {name} was accepted")
+                };
+                let e = format!("{e:#}");
+                assert!(e.contains(key) && e.contains(name), "{e}");
+            }
+            // These are only words: nothing is filled in.
+            for fine in [
+                "x.exe GITHUB_TOKEN",
+                "x.exe %%GITHUB_TOKEN%%",
+                "x.exe %HOME%GH_TOKEN%HOME%",
+            ] {
+                with(key, fine).unwrap();
+            }
+        }
     }
 
     #[test]
