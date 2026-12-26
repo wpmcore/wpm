@@ -34,7 +34,7 @@ enum Cmd {
     Remove {
         #[arg(required = true)]
         names: Vec<String>,
-        /// Remove the settings too
+        /// Remove the settings in the package's folder too
         #[arg(long)]
         purge: bool,
         /// Do not ask before going ahead
@@ -151,7 +151,11 @@ fn run(cli: Cli) -> Result<()> {
                 for c in &p.config {
                     println!(
                         "  {}  {}",
-                        if purge { "deletes  " } else { "keeps    " },
+                        if purge && install::purged(p, c) {
+                            "deletes  "
+                        } else {
+                            "keeps    "
+                        },
                         c.display()
                     );
                 }

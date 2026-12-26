@@ -61,7 +61,7 @@ pub struct Remove {
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// The user's own settings. They stay through updates and removal, unless removal is asked to purge.
+    /// The user's own settings. They stay through updates and removal; purging deletes those in the install folder.
     #[serde(default)]
     pub files: Vec<String>,
 }

@@ -9,7 +9,7 @@ releases, and what gets installed is one file of a release.
 wpm install owner/repo          # the newest release
 wpm install owner/repo@v1.2.0   # one release
 wpm update                      # bring everything to its newest release
-wpm remove name                 # its settings stay; --purge takes them too
+wpm remove name                 # its settings stay; --purge deletes those in its folder
 wpm list
 wpm info owner/repo             # what it is and what installing it would do
 wpm search taskbar              # repositories on GitHub with the topic wpm-package
@@ -77,7 +77,7 @@ files = ["%LOCALAPPDATA%\\Sample\\config.toml"]
 | `install.run` | A command that sets the package up. wpm waits for it. |
 | `install.start` | A command that starts the package. It is left running. |
 | `remove.run` | A command that undoes what the package did to the system (quit, unregister, restore), run before its files go. |
-| `config.files` | The user's own settings. They stay through updates, and through removal unless `--purge` is given. |
+| `config.files` | The user's own settings. Each must be a full path without `..`. They stay through updates and removal. `--purge` deletes the ones inside `install.path`; it leaves any other where it is and names it, so that you can delete it yourself. |
 
 Commands run in the folder of the package, and a program that is in that folder is the one that runs. A word
 nobody knows in the file is an error, so that a typo does not pass quietly.

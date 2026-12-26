@@ -74,6 +74,19 @@ pub fn install_dir(text: &str) -> Result<PathBuf> {
     Ok(p)
 }
 
+/// A settings file of a package: a full path with no way back up. It may be outside the install folder.
+pub fn config_file(text: &str) -> Result<PathBuf> {
+    let p = PathBuf::from(text);
+    if !p.is_absolute() {
+        bail!("`{text}` is not a full path");
+    }
+    // Both kinds of slash count everywhere, as in `inside`.
+    if text.split(['/', '\\']).any(|part| part == "..") {
+        bail!("`{text}` goes up with `..`");
+    }
+    Ok(p)
+}
+
 /// A path inside a package: relative, and staying inside.
 pub fn inside(text: &str) -> Result<&Path> {
     // Both kinds of slash count everywhere: the file is written on one system and may be checked on another.
@@ -140,6 +153,24 @@ mod tests {
         assert!(install_dir(shallow).is_err());
         assert!(install_dir("relative/folder").is_err());
         assert!(install_dir(&format!("{good}/../../x")).is_err());
+    }
+
+    #[test]
+    fn settings_files_are_full_paths_that_do_not_go_up() {
+        #[cfg(windows)]
+        let good = r"C:\Users\ada\Sample\config.toml";
+        #[cfg(not(windows))]
+        let good = "/home/ada/sample/config.toml";
+        assert_eq!(config_file(good).unwrap(), PathBuf::from(good));
+        assert!(config_file("").is_err());
+        assert!(config_file("config.toml").is_err());
+        assert!(config_file(&format!("{good}/../x")).is_err());
+        assert!(config_file(&format!(r"{good}\..\x")).is_err());
+        // A drive without a folder, and a folder without a drive, both depend on where wpm is run.
+        #[cfg(windows)]
+        for half in [r"C:config.toml", r"\Users\ada\config.toml", "/config.toml"] {
+            assert!(config_file(half).is_err(), "{half}");
+        }
     }
 
     #[test]

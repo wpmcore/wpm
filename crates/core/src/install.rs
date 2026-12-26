@@ -194,7 +194,7 @@ fn resolve(
         .config
         .files
         .iter()
-        .map(|f| Ok(PathBuf::from(paths::expand(f, ctx.env)?)))
+        .map(|f| paths::config_file(&paths::expand(f, ctx.env)?))
         .collect::<Result<Vec<_>>>()
         .with_context(|| format!("{name}: config.files"))?;
     // Settings that stayed behind when it was removed are welcome; anything else in the folder is somebody else's.
@@ -323,7 +323,14 @@ pub fn apply(ctx: &Ctx, state: &mut Installed, plan: &Plan) -> Result<()> {
     Ok(())
 }
 
-/// Takes a package off the computer. The user's settings stay unless `purge` says otherwise.
+/// Whether purging a package deletes this settings file of it: only when it is in the package's own folder.
+pub fn purged(p: &Package, file: &Path) -> bool {
+    // The paths come from a file anyone can write to, so a `..` is looked for again: it can lead out of the folder.
+    within(file, &p.path) && paths::config_file(&file.to_string_lossy()).is_ok()
+}
+
+/// Takes a package off the computer. The user's settings stay unless `purge` says otherwise,
+/// and those outside the package's folder stay even then.
 pub fn remove(ctx: &Ctx, state: &mut Installed, name: &str, purge: bool) -> Result<()> {
     let Some(p) = state.packages.get(name).cloned() else {
         bail!("{name} is not installed. `wpm list` shows what is.")
@@ -338,8 +345,12 @@ pub fn remove(ctx: &Ctx, state: &mut Installed, name: &str, purge: bool) -> Resu
     }
     retire(ctx, name, &p, if purge { &[] } else { &p.config })?;
     if purge {
-        for c in &p.config {
-            let _ = std::fs::remove_file(c);
+        // Those in the folder went with it. No other path is deleted: the package chose it, not the user.
+        for c in p.config.iter().filter(|c| !purged(&p, c)) {
+            (ctx.say)(&format!(
+                "Not deleted, because it is outside the folder of {name}: {}. Delete it yourself if you do not need it.",
+                c.display()
+            ));
         }
     }
     state.packages.remove(name);

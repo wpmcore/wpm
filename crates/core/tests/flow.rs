@@ -179,6 +179,88 @@ fn a_package_lives_and_dies() {
     assert!(remove(&w, "sample", false).is_err());
 }
 
+/// Installs `sample`, whose settings are one file in its folder and one next to it, which the user had already.
+fn with_settings_outside(w: &World) -> PathBuf {
+    let text = wpm("sample", "")
+        + "[config]\nfiles = [\"%APPS%/sample/config.toml\", \"%APPS%/thesis.docx\"]\n";
+    w.release(
+        "eve/sample",
+        "v1",
+        &text,
+        "sample-1.zip",
+        &[("a", ""), ("config.toml", "default")],
+    );
+    let outside = w.apps().join("thesis.docx");
+    std::fs::create_dir_all(w.apps()).unwrap();
+    std::fs::write(&outside, "years of work").unwrap();
+    install(w, &["eve/sample"]).unwrap();
+    outside
+}
+
+#[test]
+fn purging_leaves_files_outside_the_install_folder_alone() {
+    let w = World::new();
+    let outside = with_settings_outside(&w);
+    remove(&w, "sample", true).unwrap();
+    assert!(outside.exists(), "purge deleted {}", outside.display());
+    assert_eq!(read(&outside), "years of work");
+    // What is in the folder goes as before.
+    assert!(!w.apps().join("sample").exists() && w.state().packages.is_empty());
+}
+
+#[test]
+fn purging_names_the_files_it_leaves() {
+    let w = World::new();
+    with_settings_outside(&w);
+    let said = std::cell::RefCell::new(vec![]);
+    let src = w.source();
+    with(&w, &src, None, false, |ctx| {
+        let ctx = Ctx {
+            home: ctx.home.clone(),
+            say: &|m| said.borrow_mut().push(m.to_string()),
+            ..*ctx
+        };
+        install::remove(&ctx, &mut w.state(), "sample", true).unwrap();
+    });
+    let said = said.into_inner().join("\n");
+    assert!(said.contains("thesis.docx"), "{said}");
+    assert!(!said.contains("config.toml"), "{said}");
+}
+
+#[test]
+fn a_written_down_path_that_goes_up_is_not_purged() {
+    let w = World::new();
+    let outside = with_settings_outside(&w);
+    // Another program changes installed.toml: the path starts in the folder and leaves it.
+    let mut state = w.state();
+    state.packages.get_mut("sample").unwrap().config =
+        vec![w.apps().join("sample").join("..").join("thesis.docx")];
+    state.save(&w.home()).unwrap();
+    remove(&w, "sample", true).unwrap();
+    assert!(outside.exists(), "purge deleted {}", outside.display());
+}
+
+#[test]
+fn a_config_file_must_be_a_full_path_that_does_not_go_up() {
+    let w = World::new();
+    for (name, file) in [
+        ("relative", "settings/config.toml"),
+        ("up", "%APPS%/up/../../thesis.docx"),
+        ("back", "%APPS%\\\\back\\\\..\\\\thesis.docx"),
+    ] {
+        let text = wpm(name, "") + &format!("[config]\nfiles = [\"{file}\"]\n");
+        let repo = format!("eve/{name}");
+        w.release(&repo, "v1", &text, &format!("{name}-1.zip"), &[("a", "")]);
+        let Err(e) = install(&w, &[&repo]) else {
+            panic!("{file} was accepted")
+        };
+        let e = format!("{e:#}");
+        let end = file.rsplit(['/', '\\']).next().unwrap();
+        assert!(e.contains(name) && e.contains(end), "{e}");
+        assert!(!w.apps().join(name).exists() && w.state().packages.is_empty());
+    }
+}
+
 #[test]
 fn one_taskbar_at_a_time() {
     let w = World::new();
