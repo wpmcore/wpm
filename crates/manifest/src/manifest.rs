@@ -105,6 +105,9 @@ impl Manifest {
             }
             commands.insert(command, b);
         }
+        for f in &self.config.files {
+            self.no_program(f, f)?;
+        }
         for (key, c) in [
             ("install.run", &self.install.run),
             ("install.start", &self.install.start),
@@ -116,6 +119,16 @@ impl Manifest {
             }
             // Filled in only when it runs, which is after the package is installed. That is late to say no.
             paths::no_token(c).context(key)?;
+        }
+        Ok(())
+    }
+
+    /// Refuses an entry of `config.files` that leads to a program of the package. Settings are not replaced by an
+    /// update, so the program would stay the old one. `leads_to` is the path of the entry from the package's folder.
+    pub fn no_program(&self, entry: &str, leads_to: &str) -> Result<()> {
+        let mut programs = self.install.bin.iter();
+        if let Some(b) = programs.find(|b| paths::same_file(b, leads_to)) {
+            bail!("config.files: `{entry}` is the program `{b}` of install.bin, and an update would not replace it");
         }
         Ok(())
     }
@@ -360,8 +373,8 @@ asset = "{name}-{{version}}-x64.zip"
 # run = "{name}.exe --quit"
 
 [config]
-# The user's own settings: kept through updates and removal.
-# files = ["%LOCALAPPDATA%\\{name}\\config.toml"]
+# The user's own settings: kept through updates and removal. A path from the package's folder, or a full one.
+# files = ["config.toml", "%LOCALAPPDATA%\\{name}\\config.toml"]
 "#
     )
 }
@@ -456,6 +469,38 @@ files = ["%LOCALAPPDATA%\\Sample\\config.toml"]
         bad("provides = [\"taskbar\"]", "provides = [\"Task Bar\"]");
         // A word nobody knows is a typo, and a typo in this file should not pass quietly.
         bad("description", "descripton");
+    }
+
+    #[test]
+    fn a_program_of_the_package_is_no_settings_file() {
+        let parse = |bin: &str, file: &str| {
+            let text = format!(
+                "name = \"x\"\n[install]\nasset = \"x.zip\"\nbin = ['a.exe', '{bin}']\n[config]\nfiles = ['a.toml', '{file}']\n"
+            );
+            Manifest::parse(&text)
+        };
+        for (bin, file) in [
+            ("tool.exe", "tool.exe"),
+            ("tool.exe", "Tool.EXE"),
+            ("bin/tool.exe", r"BIN\tool.exe"),
+            (r"bin\tool.exe", "bin//./tool.exe"),
+            ("./tool.exe", "tool.exe"),
+            // To Windows these are one name.
+            ("bin./tool.exe", "bin/tool.exe"),
+        ] {
+            let Err(e) = parse(bin, file) else {
+                panic!("{file} was accepted beside {bin}")
+            };
+            let e = format!("{e:#}");
+            assert!(
+                e.contains("config.files") && e.contains("install.bin"),
+                "{e}"
+            );
+            assert!(e.contains(file) && e.contains(bin), "{e}");
+        }
+        for file in ["tool.toml", "tool.exe.toml", "bin/tool.exe", "tool"] {
+            parse("tool.exe", file).unwrap();
+        }
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! What is installed. One file in wpm's folder; everything `remove` and `update` need is in it,
 //! so that they work without asking GitHub.
 use crate::manifest::{is_tag, toml_error};
+use crate::paths::{self, Settings};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -73,6 +74,15 @@ impl Installed {
         // Not an error: wpm 0.1.1 took tags that are refused now, and those packages must stay removable.
         for p in all.packages.values_mut().filter(|p| !is_tag(&p.tag)) {
             p.tag = UNKNOWN_TAG.into();
+        }
+        // wpm 0.1.1 wrote a settings file down as the package named it. A path that is not a full one matches no
+        // file, and settings that are said to be kept would be deleted.
+        for p in all.packages.values_mut() {
+            for file in &mut p.config {
+                if let Ok(Settings::Beside(f)) = paths::settings(&file.to_string_lossy()) {
+                    *file = p.path.join(f);
+                }
+            }
         }
         Ok(all)
     }

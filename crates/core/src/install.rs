@@ -5,7 +5,7 @@
 //! downloaded, checked and unpacked in full before the old one is touched.
 use crate::limits::{amount, MOST_DEPENDENCIES, MOST_DOWNLOADED, MOST_ENTRIES, MOST_UNPACKED};
 use crate::manifest::{self, is_tag, Manifest, Repo, TAG_RULE};
-use crate::paths::{self, Env};
+use crate::paths::{self, Env, Settings};
 use crate::source::{Asset, Source};
 use crate::state::{Installed, Leftovers, Package};
 use crate::unpack::unzip;
@@ -41,7 +41,10 @@ pub struct Plan {
     pub path: PathBuf,
     /// The folder it is in now, when that is another one. wpm 0.1.1 let packages choose.
     pub moves_from: Option<PathBuf>,
+    /// The user's settings, all by their full paths.
     pub config: Vec<PathBuf>,
+    /// Those of them that the package named by a path in its own folder, by that path.
+    pub beside: Vec<PathBuf>,
     /// The names of the commands it gets.
     pub shims: Vec<String>,
     /// The version that is installed now.
@@ -254,13 +257,23 @@ fn resolve(
     let moves_from = now
         .filter(|now| !same(&on_disk(now), &on_disk(&path)))
         .cloned();
-    let config = m
-        .config
-        .files
-        .iter()
-        .map(|f| paths::config_file(&paths::expand(f, ctx.env)?))
-        .collect::<Result<Vec<_>>>()
-        .with_context(|| format!("{name}: config.files"))?;
+    let (mut config, mut beside) = (vec![], vec![]);
+    for entry in &m.config.files {
+        let file = paths::expand(entry, ctx.env).and_then(|f| paths::settings(&f));
+        let file = match file.with_context(|| format!("{name}: config.files"))? {
+            Settings::Full(f) => f,
+            Settings::Beside(f) => {
+                beside.push(f.clone());
+                path.join(f)
+            }
+        };
+        // Once more: only now is it known where a variable or a full path leads.
+        if let Ok(f) = paths::from_folder(&path, &file) {
+            m.no_program(entry, &f.to_string_lossy())
+                .with_context(|| name.clone())?;
+        }
+        config.push(file);
+    }
     // Settings that stayed behind when it was removed are welcome; anything else in the folder is somebody else's.
     // Which those are is what wpm wrote down, not what the package says.
     let left: Vec<PathBuf> = state
@@ -302,6 +315,7 @@ fn resolve(
         path,
         moves_from,
         config,
+        beside,
         shims,
         from: installed.map(|(_, p)| p.tag.clone()),
     });
@@ -395,6 +409,56 @@ fn make_ready(
     Ok(sum)
 }
 
+/// Whether the new version leaves room for the settings that stay. Putting it into place would fail halfway if not.
+fn leaves_room(plan: &Plan, old: Option<&Package>, stage: &Path) -> Result<()> {
+    let there = old.into_iter().flat_map(|p| &p.config);
+    // Only those in the folder are looked at.
+    let there = there.filter_map(|f| paths::from_folder(&plan.path, f).ok());
+    let there = there.filter(|f| plan.path.join(f).is_file());
+    for f in plan.beside.iter().cloned().chain(there) {
+        let above = f.ancestors().skip(1).filter(|a| *a != Path::new(""));
+        if stage.join(&f).is_dir() || above.into_iter().any(|a| stage.join(a).is_file()) {
+            bail!(
+                "{} is a settings file of {}, and {} has something else in its place. Nothing was installed.",
+                f.display(),
+                plan.manifest.name,
+                plan.asset.name
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Copies the settings beside a program that moves over those of its new version. The old ones stay.
+fn bring_along(ctx: &Ctx, plan: &Plan, stage: &Path) -> Result<()> {
+    let Some(from) = &plan.moves_from else {
+        return Ok(());
+    };
+    for f in &plan.beside {
+        let (old, new) = (from.join(f), stage.join(f));
+        if !old.is_file() {
+            continue;
+        }
+        // A link leads to a file that is not the package's.
+        let real = old.canonicalize();
+        if !real.is_ok_and(|real| same(&real, &on_disk(from).join(f))) {
+            (ctx.say)(&format!(
+                "Warning: {} is behind a link, and is not copied to the new folder.",
+                old.display()
+            ));
+            continue;
+        }
+        if let Some(dir) = new.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        // One that is there can be read-only, and could not be written over.
+        let _ = std::fs::remove_file(&new);
+        std::fs::copy(&old, &new)
+            .with_context(|| format!("cannot copy the settings in {}", old.display()))?;
+    }
+    Ok(())
+}
+
 /// Carries one plan out and writes down what is installed now.
 pub fn apply(ctx: &Ctx, state: &mut Installed, plan: &Plan) -> Result<()> {
     apply_within(ctx, state, plan, MOST_UNPACKED)
@@ -410,16 +474,28 @@ fn apply_within(ctx: &Ctx, state: &mut Installed, plan: &Plan, most_unpacked: u6
     let file = cache.join(format!("{name}-{}", plan.asset.name));
 
     // All of the new version stands ready before the old one is touched.
-    let ready = make_ready(ctx, plan, &file, &stage, most_unpacked);
+    let old = state.packages.get(name).cloned();
+    let ready = make_ready(ctx, plan, &file, &stage, most_unpacked).and_then(|sum| {
+        leaves_room(plan, old.as_ref(), &stage)?;
+        bring_along(ctx, plan, &stage)?;
+        Ok(sum)
+    });
     if ready.is_err() {
         let _ = std::fs::remove_dir_all(&stage);
         let _ = std::fs::remove_file(&file);
     }
     let sum = ready?;
 
-    if let Some(old) = state.packages.get(name).cloned() {
+    if let Some(old) = old {
         (ctx.say)(&format!("Replacing {name} {}", old.tag));
-        retire(ctx, name, &old, &old.config)?;
+        // The new version can be the first to say that a file is the user's.
+        let mut keep = old.config.clone();
+        keep.extend(plan.beside.iter().map(|f| old.path.join(f)));
+        retire(ctx, name, &old, &keep)?;
+        // Once more, as a program can save its settings when it quits. The first copies are there if this fails.
+        if let Err(e) = bring_along(ctx, plan, &stage) {
+            (ctx.say)(&format!("Warning: {e:#}"));
+        }
         // It moves to another folder. What stays in this one is still its own, should it come back.
         // Looked up now, as the new folder can be inside the old one.
         if plan.moves_from.is_some() {

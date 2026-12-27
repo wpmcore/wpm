@@ -393,5 +393,23 @@ fn check(file: Option<PathBuf>) -> Result<()> {
             line!("  {what}  {c}");
         }
     }
+    for f in &m.config.files {
+        let missing = std::cell::Cell::new(false);
+        let env = |name: &str| {
+            let value = system_env(name);
+            missing.set(missing.get() || value.is_none());
+            value
+        };
+        match paths::expand(f, &env) {
+            Ok(file) => {
+                paths::settings(&file).context("config.files")?;
+            }
+            // It can be set where the package is going to be installed.
+            Err(e) if missing.get() => {
+                line!("  config.files cannot be checked on this computer: {e:#}");
+            }
+            Err(e) => return Err(e.context("config.files")),
+        }
+    }
     Ok(())
 }

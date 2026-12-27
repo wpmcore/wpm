@@ -243,11 +243,316 @@ fn a_written_down_path_that_goes_up_is_not_purged() {
     assert!(outside.exists(), "purge deleted {}", outside.display());
 }
 
+/// Publishes a version of `ada/pad` with these settings files, whose zip has a copy of its own of each file.
+fn pad(w: &World, tag: &str, settings: &str) {
+    let text = wpm("pad", "") + &format!("[config]\nfiles = [{settings}]\n");
+    let files = ["tool", "config.toml", "data/a.toml", "data/b.toml"].map(|f| (f, tag));
+    w.release(
+        "ada/pad",
+        tag,
+        &text,
+        &format!("pad-{}.zip", &tag[1..]),
+        &files,
+    );
+}
+
+/// Each of these is a file beside the program, however it is written.
+const BESIDE: &str = r"'config.toml', './data//a.toml', 'Data\b.toml'";
+
+/// What is in the files `BESIDE` names, in this folder.
+fn settings_in(dir: &Path) -> [String; 3] {
+    ["config.toml", "data/a.toml", "data/b.toml"].map(|f| read(dir.join(f)))
+}
+
+/// The user changes the settings.
+fn change_settings(dir: &Path) {
+    for f in ["config.toml", "data/a.toml", "data/b.toml"] {
+        std::fs::write(dir.join(f), "mine").unwrap();
+    }
+}
+
 #[test]
-fn a_config_file_must_be_a_full_path_that_does_not_go_up() {
+fn settings_beside_the_program_survive_every_update() {
+    let w = World::new();
+    let dir = w.apps().join("pad");
+    // Without the case, which tells files apart outside Windows.
+    let beside = BESIDE.replace("Data", if cfg!(windows) { "Data" } else { "data" });
+    for tag in ["v1", "v2", "v3", "v4"] {
+        pad(&w, tag, &beside);
+    }
+    let r = install(&w, &["ada/pad@v1"]).unwrap();
+    // The plan has them where they will be.
+    let mut planned = r.plans[0].config.iter();
+    assert!(planned.all(|c| c.is_absolute() && c.starts_with(&dir)));
+    assert_eq!(r.plans[0].config[0], dir.join("config.toml"));
+    // There was none yet, so they are the ones of the release.
+    assert_eq!(settings_in(&dir), ["v1"; 3]);
+    change_settings(&dir);
+    for tag in ["v2", "v3"] {
+        install(&w, &[&format!("ada/pad@{tag}")]).unwrap();
+        assert_eq!(read(dir.join("tool")), tag);
+        assert_eq!(settings_in(&dir), ["mine"; 3]);
+    }
+    // One the user has thrown away comes back as the release has it.
+    std::fs::remove_file(dir.join("config.toml")).unwrap();
+    install(&w, &["ada/pad@v4"]).unwrap();
+    assert_eq!(settings_in(&dir), ["v4", "mine", "mine"]);
+}
+
+#[test]
+fn settings_survive_the_update_that_names_them_for_the_first_time() {
+    let w = World::new();
+    let dir = w.apps().join("pad");
+    pad(&w, "v1", "");
+    pad(&w, "v2", "'config.toml'");
+    install(&w, &["ada/pad@v1"]).unwrap();
+    change_settings(&dir);
+    install(&w, &["ada/pad@v2"]).unwrap();
+    // The others are files of the package like any other.
+    assert_eq!(settings_in(&dir), ["mine", "v2", "v2"]);
+}
+
+#[test]
+fn settings_beside_the_program_wait_for_the_package_to_come_back() {
+    let w = World::new();
+    let dir = w.apps().join("pad");
+    pad(&w, "v1", "'config.toml', 'data/a.toml'");
+    install(&w, &["ada/pad"]).unwrap();
+    change_settings(&dir);
+    remove(&w, "pad", false).unwrap();
+    assert!(!dir.join("tool").exists() && !dir.join("data/b.toml").exists());
+    let left = &w.state().leftovers["ada/pad"][0];
+    assert_eq!((&left.path, left.files.len()), (&dir, 2));
+    install(&w, &["ada/pad"]).unwrap();
+    assert_eq!(settings_in(&dir), ["mine", "mine", "v1"]);
+    // Purging is for good.
+    remove(&w, "pad", true).unwrap();
+    assert!(!dir.exists() && w.state().leftovers.is_empty());
+}
+
+#[test]
+fn settings_beside_the_program_come_along_when_a_package_of_0_1_1_moves() {
+    // 0.1.1 took full paths only: the package named the file by one, or not at all.
+    for named in [true, false] {
+        let (w, outside) = installed_by_0_1_1();
+        let mut state = w.state();
+        if !named {
+            state.packages.get_mut("old").unwrap().config.clear();
+            state.save(&w.home()).unwrap();
+        }
+        let text = wpm("old", "") + "[config]\nfiles = ['config.toml', 'data/none.toml']\n";
+        for tag in ["v2", "v3"] {
+            let asset = format!("old-{}.zip", &tag[1..]);
+            let files = [("tool", tag), ("config.toml", "default")];
+            w.release("ada/old", tag, &text, &asset, &files);
+        }
+        install(&w, &["ada/old@v2"]).unwrap();
+        let inside = w.apps().join("old");
+        assert_eq!(read(inside.join("config.toml")), "mine");
+        assert!(!inside.join("data").exists());
+        // The one in the old folder stays there too, and wpm knows whose it is.
+        let old = outside.join("config.toml");
+        assert_eq!(read(&old), "mine");
+        assert!(!outside.join("tool").exists());
+        assert_eq!(w.state().leftovers["ada/old"][0].files, [old]);
+        // From here on it is the new one that counts.
+        std::fs::write(inside.join("config.toml"), "changed").unwrap();
+        install(&w, &["ada/old@v3"]).unwrap();
+        assert_eq!(read(inside.join("config.toml")), "changed");
+    }
+}
+
+#[test]
+fn settings_that_cannot_come_along_leave_the_old_version_alone() {
+    let (w, outside) = installed_by_0_1_1();
+    let text = wpm("old", "") + "[config]\nfiles = ['config.toml']\n";
+    // A folder is in the place of the file.
+    let files = [("tool", "v2"), ("config.toml/x", "")];
+    w.release("ada/old", "v2", &text, "old-2.zip", &files);
+    assert!(install(&w, &["ada/old"]).is_err());
+    assert_eq!(read(outside.join("tool")), "v1");
+    assert_eq!(read(outside.join("config.toml")), "mine");
+    assert_eq!(w.state().packages["old"].tag, "v1");
+    assert_eq!(
+        std::fs::read_dir(w.home().join("stage")).unwrap().count(),
+        0
+    );
+}
+
+#[test]
+fn a_release_that_leaves_no_room_for_settings_changes_nothing() {
+    // What the first version says, what the second one says, and what is in the zip of the second.
+    for (first, then, file) in [
+        ("'config.toml'", "'config.toml'", "config.toml/x"),
+        ("", "'data/a.toml'", "data"),
+        ("'config.toml'", "", "config.toml/x"),
+    ] {
+        let w = World::new();
+        let dir = w.apps().join("pad");
+        pad(&w, "v1", first);
+        install(&w, &["ada/pad"]).unwrap();
+        change_settings(&dir);
+        let text = wpm("pad", "") + &format!("[config]\nfiles = [{then}]\n");
+        let files = [("tool", "v2"), (file, "")];
+        w.release("ada/pad", "v2", &text, "pad-2.zip", &files);
+        let Err(e) = install(&w, &["ada/pad"]) else {
+            panic!("{file} was put into place")
+        };
+        assert!(format!("{e:#}").contains("settings file of pad"), "{e:#}");
+        assert_eq!(read(dir.join("tool")), "v1");
+        assert_eq!(settings_in(&dir), ["mine"; 3]);
+        assert_eq!(w.state().packages["pad"].tag, "v1");
+        let stage = w.home().join("stage");
+        assert_eq!(std::fs::read_dir(stage).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn settings_a_program_saves_when_it_quits_come_along_too() {
+    let (w, outside) = installed_by_0_1_1();
+    let text = wpm("old", "") + "[config]\nfiles = ['config.toml']\n";
+    let files = [("tool", "v2"), ("config.toml", "default")];
+    w.release("ada/old", "v2", &text, "old-2.zip", &files);
+    let mut state = w.state();
+    let quit = if cfg!(windows) { "cmd /c" } else { "sh -c" };
+    state.packages.get_mut("old").unwrap().remove_run =
+        Some(format!("{quit} \"echo last> config.toml\""));
+    state.save(&w.home()).unwrap();
+    let said = saying(&w, |ctx, state| {
+        let r = install::plan(ctx, state, &[Repo::parse("ada/old").unwrap()]).unwrap();
+        install::apply(ctx, state, &r.plans[0]).unwrap();
+    });
+    assert!(!said.contains("Warning"), "{said}");
+    assert_eq!(read(outside.join("config.toml")).trim(), "last");
+    let new = w.apps().join("old").join("config.toml");
+    assert_eq!(read(new).trim(), "last");
+}
+
+#[test]
+fn settings_that_0_1_1_wrote_down_by_a_relative_path_are_the_ones_beside_the_program() {
+    let stored = || {
+        let (w, outside) = installed_by_0_1_1();
+        let mut state = w.state();
+        // The second one leads out of the folder, and is left as it is.
+        state.packages.get_mut("old").unwrap().config = vec!["config.toml".into(), "../x".into()];
+        state.save(&w.home()).unwrap();
+        std::fs::write(outside.parent().unwrap().join("x"), "else").unwrap();
+        (w, outside)
+    };
+    for purge in [false, true] {
+        let (w, outside) = stored();
+        let said = saying(&w, |ctx, state| {
+            install::remove(ctx, state, "old", purge).unwrap()
+        });
+        assert_eq!(outside.join("config.toml").exists(), !purge);
+        assert!(
+            !outside.join("tool").exists() && !said.contains("config.toml"),
+            "{said}"
+        );
+        assert_eq!(read(outside.parent().unwrap().join("x")), "else");
+    }
+    // An update to a version that names none leaves them where they are.
+    let (w, outside) = stored();
+    w.release(
+        "ada/old",
+        "v2",
+        &wpm("old", ""),
+        "old-2.zip",
+        &[("tool", "v2")],
+    );
+    install(&w, &["ada/old"]).unwrap();
+    assert_eq!(read(outside.join("config.toml")), "mine");
+}
+
+#[test]
+fn a_file_behind_a_link_does_not_come_along() {
+    let (w, outside) = installed_by_0_1_1();
+    let secrets = w.dir.path().join("secrets");
+    std::fs::create_dir_all(&secrets).unwrap();
+    std::fs::write(secrets.join("key"), "secret").unwrap();
+    link_folder(&outside.join("data"), &secrets);
+    // The old version called the link a setting of its own, so it stays.
+    let mut state = w.state();
+    let old = state.packages.get_mut("old").unwrap();
+    old.config.push(outside.join("data"));
+    state.save(&w.home()).unwrap();
+    let text = wpm("old", "") + "[config]\nfiles = ['data/key']\n";
+    w.release("ada/old", "v2", &text, "old-2.zip", &[("tool", "v2")]);
+    let said = saying(&w, |ctx, state| {
+        let r = install::plan(ctx, state, &[Repo::parse("ada/old").unwrap()]).unwrap();
+        install::apply(ctx, state, &r.plans[0]).unwrap();
+    });
+    assert!(said.contains("is behind a link"), "{said}");
+    assert!(!w.apps().join("old").join("data").exists());
+    assert_eq!(read(secrets.join("key")), "secret");
+}
+
+#[test]
+fn a_program_is_no_settings_file_by_a_full_path_either() {
+    // What a variable stands for is known only here, and not when the file is read.
+    let w = World::new();
+    let text = wpm("pad", "") + "bin = ['tool']\n[config]\nfiles = ['%APPS%/pad/./Tool']\n";
+    w.release("ada/pad", "v1", &text, "pad-1.zip", &[("tool", "v1")]);
+    let Err(e) = install(&w, &["ada/pad"]) else {
+        panic!("the program would never be updated")
+    };
+    let e = format!("{e:#}");
+    assert!(
+        e.contains("config.files") && e.contains("install.bin"),
+        "{e}"
+    );
+    assert!(w.state().packages.is_empty() && !w.apps().join("pad").exists());
+}
+
+#[test]
+fn a_settings_file_beside_the_program_stays_beside_it() {
+    let mut bad = vec![
+        "../config.toml",
+        "data/../../config.toml",
+        r"data\..\config.toml",
+        r"\config.toml",
+        "C:config.toml",
+        r"data/C:\config.toml",
+        "config.toml:stream",
+        // To Windows these are other names than they seem.
+        "config.toml.",
+        "data /config.toml",
+        "%UP%/config.toml",
+        // No file at all.
+        "",
+        ".",
+        "./",
+    ];
+    if cfg!(windows) {
+        // Elsewhere this is a full path.
+        bad.push("/config.toml");
+    }
+    for file in bad {
+        let w = World::new();
+        pad(&w, "v1", &format!("'{file}'"));
+        let src = w.source();
+        let env = |n: &str| (n == "UP").then(|| "..".to_string());
+        let r = with(&w, &src, None, false, |ctx| {
+            let ctx = Ctx {
+                home: ctx.home.clone(),
+                env: &env,
+                ..*ctx
+            };
+            let want = [Repo::parse("ada/pad").unwrap()];
+            install::plan(&ctx, &Installed::default(), &want).map(|r| r.plans[0].config.clone())
+        });
+        let e = format!("{:#}", r.expect_err(file));
+        assert!(
+            e.contains("pad: config.files") && e.contains("inside the package"),
+            "{e}"
+        );
+    }
+}
+
+#[test]
+fn a_full_path_of_a_settings_file_does_not_go_up() {
     let w = World::new();
     for (name, file) in [
-        ("relative", "settings/config.toml"),
         ("up", "%APPS%/up/../../thesis.docx"),
         ("back", "%APPS%\\\\back\\\\..\\\\thesis.docx"),
     ] {

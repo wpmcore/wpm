@@ -62,7 +62,7 @@ start = "sample.exe"
 run = "sample.exe --quit"
 
 [config]
-files = ["%LOCALAPPDATA%\\Sample\\config.toml"]
+files = ["config.toml", "%LOCALAPPDATA%\\Sample\\config.toml"]
 ```
 
 | Key | Meaning |
@@ -79,7 +79,7 @@ files = ["%LOCALAPPDATA%\\Sample\\config.toml"]
 | `install.run` | A command that sets the package up. wpm waits for it. |
 | `install.start` | A command that starts the package. It is left running. |
 | `remove.run` | A command that undoes what the package did to the system (quit, unregister, restore), run before its files go. |
-| `config.files` | The user's own settings. Each must be a full path without `..`. They stay through updates and removal. `--purge` deletes the ones inside the package's folder; it leaves any other where it is and names it, so that you can delete it yourself. |
+| `config.files` | The user's own settings, which stay through updates and removal. Each is a file inside the package's folder, such as `config.toml` or `data\config.toml`, or a full path; neither can hold `..` or be a program of `install.bin`. A file inside the folder comes from the release only when there is none yet. `--purge` deletes the ones inside the package's folder; it leaves any other where it is and names it, so that you can delete it yourself. wpm 0.1.1 does not understand a path inside the folder: it installs the package without a word, and its next update deletes or replaces that file. |
 
 Commands run in the folder of the package, and a program that is in that folder is the one that runs. A word
 nobody knows in the file is an error, so that a typo does not pass quietly. So is a control character in any

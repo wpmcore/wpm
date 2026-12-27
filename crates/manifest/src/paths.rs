@@ -1,5 +1,5 @@
 //! Where things are: the folder wpm keeps its own files in, and the paths a package asks for.
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use std::path::{Component, Path, PathBuf};
 
 /// Looks a variable up. The real one asks the environment; tests bring their own.
@@ -110,6 +110,81 @@ pub fn config_file(text: &str) -> Result<PathBuf> {
         bail!("`{text}` goes up with `..`");
     }
     Ok(p)
+}
+
+/// The folders of a path and its last name, whichever slash is between them.
+fn parts(text: &str) -> impl Iterator<Item = &str> {
+    text.split(['/', '\\'])
+        .filter(|p| !p.is_empty() && *p != ".")
+}
+
+/// The path of a file from this folder; an error when it is not in it.
+/// Only the text is compared. Looking for a file on a network connects to it, so what was written down as a file
+/// has to pass here before anything looks for it, and what is looked for then is put together with the folder.
+pub fn from_folder(folder: &Path, file: &Path) -> Result<PathBuf> {
+    let (folder, file) = (folder.to_string_lossy(), file.to_string_lossy());
+    if is_remote(&file) {
+        bail!("`{file}` is the path of a network or a device");
+    }
+    let mut rest = parts(&file);
+    let inside = parts(&folder).all(|f| {
+        rest.next()
+            .is_some_and(|p| p.to_lowercase() == f.to_lowercase())
+    });
+    let rest: Vec<&str> = rest.collect();
+    // A drive in the middle of a path would make it a path of that drive.
+    if !inside || rest.is_empty() || rest.iter().any(|p| *p == ".." || p.contains(':')) {
+        bail!("`{file}` is not in {folder}");
+    }
+    Ok(rest.iter().collect())
+}
+
+/// Whether two paths are of the same file, going by their text: without the case, the kind of slash, and the
+/// dots and spaces at the end of a name, which Windows drops.
+pub fn same_file(a: &str, b: &str) -> bool {
+    let plain = |text| {
+        let names = parts(text).map(|p| p.trim_end_matches(['.', ' ']).to_lowercase());
+        names.collect::<Vec<_>>()
+    };
+    plain(a) == plain(b)
+}
+
+/// Where a package says one of its settings files is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Settings {
+    /// In the package's own folder, by its path from there.
+    Beside(PathBuf),
+    /// Anywhere, by a full path.
+    Full(PathBuf),
+}
+
+/// An entry of `config.files`, with its variables filled in.
+pub fn settings(text: &str) -> Result<Settings> {
+    if Path::new(text).is_absolute() {
+        let full = config_file(text);
+        return Ok(Settings::Full(full.with_context(|| {
+            format!("`{text}` is a full path, and cannot be used")
+        })?));
+    }
+    beside(text).map(Settings::Beside).with_context(|| {
+        format!("`{text}` is not a full path, so it has to name a file inside the package's folder")
+    })
+}
+
+/// The path of a file in the package's folder, written in one way only: files are told apart by their paths.
+fn beside(text: &str) -> Result<PathBuf> {
+    inside(text)?;
+    let parts: Vec<&str> = parts(text).collect();
+    if parts.is_empty() {
+        bail!("it names no file");
+    }
+    for part in &parts {
+        // Windows would take these for another file than the one that is written there, or for none.
+        if part.ends_with(['.', ' ']) || is_device(&part.to_lowercase()) {
+            bail!("`{part}` ends in a dot or a space, or is a device of Windows such as `nul`");
+        }
+    }
+    Ok(parts.iter().collect())
 }
 
 /// A path inside a package: relative, and staying inside.
@@ -327,12 +402,82 @@ mod tests {
     }
 
     #[test]
+    fn a_path_on_a_network_is_refused_by_its_text_alone() {
+        let folder = Path::new(r"C:\Users\ada\wpm\apps\pad");
+        // None of these is there, nor is the folder: an answer that came from the disk would be another one.
+        for bad in [
+            r"\\server\share\x",
+            "//server/share/x",
+            r"\/server\share\x",
+            r"\\?\UNC\server\share\x",
+            r"\\?\C:\Users\ada\wpm\apps\pad\x",
+            r"\\.\C:\Users\ada\wpm\apps\pad\x",
+            r"\\C:\Users\ada\wpm\apps\pad\x",
+        ] {
+            let e = from_folder(folder, Path::new(bad)).expect_err(bad);
+            assert!(e.to_string().contains("network"), "{e}");
+        }
+        // Nor does one get out of the folder, whatever is put after it.
+        for bad in [
+            r"C:\Users\ada\wpm\apps\padding\x",
+            r"C:\Users\ada\wpm\apps\pad\..\x",
+            r"C:\Users\ada\wpm\apps\pad\D:\x",
+            r"C:\Users\ada\wpm\apps\pad",
+            r"C:\x",
+            "x",
+            "",
+        ] {
+            assert!(from_folder(folder, Path::new(bad)).is_err(), "{bad}");
+        }
+        for good in [
+            r"C:\Users\ada\wpm\apps\pad\data\x",
+            r"c:/users/ADA/wpm//apps/./pad/data\x",
+        ] {
+            let rest = from_folder(folder, Path::new(good)).unwrap();
+            assert_eq!(rest, ["data", "x"].iter().collect::<PathBuf>());
+        }
+    }
+
+    #[test]
+    fn a_settings_file_beside_the_program_is_written_in_one_way() {
+        let place = |parts: &[&str]| Settings::Beside(parts.iter().collect());
+        assert_eq!(settings("config.toml").unwrap(), place(&["config.toml"]));
+        for same in ["data/a.toml", r"data\a.toml", r".\data//.\a.toml"] {
+            assert_eq!(
+                settings(same).unwrap(),
+                place(&["data", "a.toml"]),
+                "{same}"
+            );
+        }
+        assert!(settings(".config/..a").is_ok());
+        for bad in [
+            "",
+            ".",
+            "./",
+            "nul",
+            "data/Con.toml",
+            "a./b",
+            "a /b",
+            "b.",
+            "a/../b",
+            "C:b",
+            "a:b",
+        ] {
+            let e = format!("{:#}", settings(bad).unwrap_err());
+            assert!(e.contains("is not a full path"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
     fn settings_files_are_full_paths_that_do_not_go_up() {
         #[cfg(windows)]
         let good = r"C:\Users\ada\Sample\config.toml";
         #[cfg(not(windows))]
         let good = "/home/ada/sample/config.toml";
         assert_eq!(config_file(good).unwrap(), PathBuf::from(good));
+        assert_eq!(settings(good).unwrap(), Settings::Full(good.into()));
+        let e = format!("{:#}", settings(&format!("{good}/../x")).unwrap_err());
+        assert!(e.contains("is a full path"), "{e}");
         assert!(config_file("").is_err());
         assert!(config_file("config.toml").is_err());
         assert!(config_file(&format!("{good}/../x")).is_err());

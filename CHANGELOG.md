@@ -29,6 +29,10 @@
   wpm 0.1.1 cannot install a package whose `.wpm` lacks it.
 - A package that 0.1.1 installed elsewhere can still be removed. Its next update moves it to the new folder; the
   plan names both, and settings in the old folder stay there.
+- `config.files` can name a file inside the package's own folder, such as `config.toml`. It stays through updates and
+  removal, and `--purge` deletes it. When a package of 0.1.1 moves to the new folder, such a file is copied along. wpm
+  0.1.1 does not understand such an entry: it installs the package, and its next update loses the file.
+- A program of `install.bin` cannot be in `config.files`: an update would not replace it.
 - The name of a package cannot end in a dot or be a device name of Windows such as `nul`. No package but wpm itself
   can be called `wpm`.
 - Whatever `installed.toml` says, `wpm remove` and `wpm update` do not empty wpm's own folder, or anything in it but

@@ -107,6 +107,59 @@ fn the_plan_of_a_move_names_both_folders() {
 }
 
 #[test]
+fn check_speaks_of_a_settings_file_only_when_something_is_wrong() {
+    let w = World::new("v1");
+    let file = w.path("source/eve/trap/v1/.wpm");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let full = w.path("else/config.toml").display().to_string();
+    let check = |files: &str| {
+        std::fs::write(&file, format!("{text}[config]\nfiles = [{files}]\n")).unwrap();
+        w.wpm(&["check", file.to_str().unwrap()])
+    };
+    let said = check(&format!("'config.toml', '{full}', '%WPM_HOME%/x.toml'"));
+    assert!(
+        said.contains("is a package") && !said.contains("error"),
+        "{said}"
+    );
+    assert!(!said.contains(".toml"), "{said}");
+    let said = check("'fine.toml', '../config.toml'");
+    assert!(
+        said.contains("error: config.files: `../config.toml` is not a full path"),
+        "{said}"
+    );
+    let said = check(&format!("'{full}/../x.toml'"));
+    assert!(
+        said.contains("error: config.files: ") && said.contains("is a full path"),
+        "{said}"
+    );
+    // It may be set where the package is installed.
+    let said = check("'%NOT_SET_HERE%/x.toml'");
+    assert!(
+        said.contains("NOT_SET_HERE% is not set") && !said.contains("error"),
+        "{said}"
+    );
+}
+
+#[test]
+fn the_plan_shows_where_settings_beside_the_program_are() {
+    let w = World::new("v1");
+    let file = w.path("source/eve/trap/v1/.wpm");
+    let text = std::fs::read_to_string(&file).unwrap() + "[config]\nfiles = ['data/config.toml']\n";
+    std::fs::write(&file, text).unwrap();
+    let plan = w.wpm(&["install", "eve/trap", "--yes"]);
+    let place = w
+        .path("home")
+        .join("apps")
+        .join("trap")
+        .join("data")
+        .join("config.toml");
+    assert!(
+        plan.contains(&format!("  settings   {}\n", place.display())),
+        "{plan}"
+    );
+}
+
+#[test]
 fn removal_says_beforehand_that_it_leaves_a_folder_alone() {
     let w = World::new("v1");
     w.wpm(&["install", "eve/trap", "--yes"]);
