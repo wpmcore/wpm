@@ -1,0 +1,4 @@
+# The version for everyone and for CI, so that a new lint comes with a commit and not on its own.
+[toolchain]
+channel = "1.101.0"
+components = ["rustfmt", "clippy"]
