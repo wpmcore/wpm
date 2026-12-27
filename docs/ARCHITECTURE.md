@@ -8,7 +8,7 @@ and all read packages through the same code.
 
 ```
 wpm/
-├── .github/workflows/     ci.yml, release.yml
+├── .github/               workflows/ci.yml and release.yml, dependabot.yml
 ├── crates/
 │   ├── manifest/          wpm-manifest   the .wpm file and path rules
 │   ├── core/              wpm-core       install, update, remove

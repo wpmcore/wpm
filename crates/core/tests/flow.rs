@@ -737,7 +737,8 @@ fn link_folder(link: &Path, to: &Path) {
         .success());
 }
 
-/// A symbolic link. `false` on a Windows where this account may not make one, as only some may.
+/// A symbolic link. `false` on a Windows where this account may not make one, as only some may. The test then
+/// goes without, and that is said. In CI it fails: a runner may make them, and nobody would read it there.
 fn symlink(link: &Path, to: &Path) -> bool {
     #[cfg(unix)]
     let made = std::os::unix::fs::symlink(to, link);
@@ -749,7 +750,18 @@ fn symlink(link: &Path, to: &Path) -> bool {
     };
     match made {
         Ok(()) => true,
-        Err(e) if cfg!(windows) && e.raw_os_error() == Some(1314) => false,
+        Err(e) if cfg!(windows) && e.raw_os_error() == Some(1314) => {
+            let thread = std::thread::current();
+            let said = format!(
+                "{}: skipped with symbolic links, as this account may not make them",
+                thread.name().unwrap_or("a test")
+            );
+            assert!(std::env::var_os("CI").is_none(), "{said}");
+            // Not `eprintln!`, which is shown for tests that fail and for no others.
+            let line = format!("{said}\n");
+            std::io::stderr().write_all(line.as_bytes()).unwrap();
+            false
+        }
         Err(e) => panic!("{}: {e}", link.display()),
     }
 }
@@ -1082,7 +1094,6 @@ fn nothing_is_written_through_a_link_to_a_file() {
     let w = World::new();
     let work = years_of_work(&w).join("tool");
     if !symlink(&w.dir.path().join("try"), &work) {
-        eprintln!("not tried: this account cannot make symbolic links");
         return;
     }
     let text = |t: &str| wpm("pad", "") + "bin = ['tool']\n[config]\nfiles = ['config.toml']\n" + t;
