@@ -4,6 +4,7 @@
 //! would be run. The user sees it and agrees. Then the plan is carried out, and the new version is
 //! downloaded, checked and unpacked in full before the old one is touched.
 use crate::limits::{amount, MOST_DEPENDENCIES, MOST_DOWNLOADED, MOST_ENTRIES, MOST_UNPACKED};
+use crate::links;
 use crate::manifest::{self, is_tag, Manifest, Repo, TAG_RULE};
 use crate::paths::{self, Env, Settings};
 use crate::source::{Asset, Source};
@@ -41,6 +42,8 @@ pub struct Plan {
     pub path: PathBuf,
     /// The folder it is in now, when that is another one. wpm 0.1.1 let packages choose.
     pub moves_from: Option<PathBuf>,
+    /// Where the folder it is in now leads, when that is a link. Only the link is removed.
+    pub link_to: Option<String>,
     /// The user's settings, all by their full paths.
     pub config: Vec<PathBuf>,
     /// Those of them that the package named by a path in its own folder, by that path.
@@ -74,14 +77,14 @@ pub fn plan(ctx: &Ctx, state: &Installed, wanted: &[Repo]) -> Result<Resolved> {
         .filter(|(n, _)| !out.plans.iter().any(|q| &q.manifest.name == *n))
         .map(|(n, p)| {
             let own = is_packages(&ctx.home, &p.path).is_ok();
-            (n, p, own.then(|| on_disk(&p.path)))
+            (n, p, own.then(|| place(&p.path)))
         })
         .collect();
     // Where each goes, and the folder it moves out of.
     let folders: Vec<(PathBuf, Option<PathBuf>)> = out
         .plans
         .iter()
-        .map(|p| (on_disk(&p.path), p.moves_from.as_deref().map(on_disk)))
+        .map(|p| (place(&p.path), p.moves_from.as_deref().map(place)))
         .collect();
     for (i, (p, (to, from))) in out.plans.iter().zip(&folders).enumerate() {
         for (name, other, there) in &others {
@@ -254,9 +257,7 @@ fn resolve(
         );
     }
     let path = package_dir(&ctx.home, name)?;
-    let moves_from = now
-        .filter(|now| !same(&on_disk(now), &on_disk(&path)))
-        .cloned();
+    let moves_from = now.filter(|now| !same(&place(now), &place(&path))).cloned();
     let (mut config, mut beside) = (vec![], vec![]);
     for entry in &m.config.files {
         let file = paths::expand(entry, ctx.env).and_then(|f| paths::settings(&f));
@@ -285,6 +286,9 @@ fn resolve(
         .flat_map(|l| credible(&ctx.home, l))
         .collect();
     let own = now.is_some() && moves_from.is_none();
+    if !own && links::is_link(&path)? {
+        bail!(through_a_link(name, &path));
+    }
     if !own && path.is_dir() && !only(&path, &left) {
         bail!("{name} wants to be installed into {}, which is there already and has things in it that wpm has not written down as left by {id}. Move them away first.", path.display());
     }
@@ -313,6 +317,7 @@ fn resolve(
         manifest: m,
         asset,
         path,
+        link_to: now.and_then(|now| link_to(now)),
         moves_from,
         config,
         beside,
@@ -320,6 +325,14 @@ fn resolve(
         from: installed.map(|(_, p)| p.tag.clone()),
     });
     Ok(())
+}
+
+fn through_a_link(name: &str, folder: &Path) -> String {
+    format!(
+        "{name} wants to be installed into {}, which is a link to {}, and wpm installs nothing through a link. Remove the link first.",
+        folder.display(),
+        links::leads_to(folder)
+    )
 }
 
 /// The folder of a package. wpm picks it, and nothing in the package has a say in it.
@@ -341,21 +354,49 @@ pub fn is_packages(home: &Path, folder: &Path) -> Result<()> {
     paths::install_dir(&folder.to_string_lossy())?;
     let home = std::path::absolute(home)?;
     let apps = home.join("apps");
-    let real = (on_disk(folder), on_disk(&home), on_disk(&apps));
     // As it is written, and once more as the disk has it: a folder can have several names.
-    for (folder, home, apps) in [(folder.to_path_buf(), home, apps), real] {
-        if within(&home, &folder) || within(&apps, &folder) {
-            bail!("it is wpm's own folder, or holds it");
-        }
-        // In it, wpm gives packages `apps\<name>` and nothing else. A longer path is no name.
-        if let Ok(name) = Path::new(&plain(&folder)).strip_prefix(plain(&apps)) {
-            manifest::package_name(&name.to_string_lossy())
-                .context("it is in wpm's own folder, and not where a package goes")?;
-        } else if within(&folder, &home) {
-            bail!("it is in wpm's own folder, and not where a package goes");
-        }
+    can_be_packages(&home, &apps, folder)?;
+    let (home, apps) = (on_disk(&home), on_disk(&apps));
+    // Of a link only the link is removed, so what counts first is where that is. In wpm's folder it is then fine
+    // wherever it leads. Elsewhere, one that leads to wpm's folder is the user's own way to it.
+    if links::is_link(folder)? && can_be_packages(&home, &apps, &place(folder))? {
+        return Ok(());
     }
+    can_be_packages(&home, &apps, &on_disk(folder))?;
     Ok(())
+}
+
+/// Whether a folder is where wpm puts packages, `true`, or outside of wpm's own folder altogether, `false`.
+fn can_be_packages(home: &Path, apps: &Path, folder: &Path) -> Result<bool> {
+    if within(home, folder) || within(apps, folder) {
+        bail!("it is wpm's own folder, or holds it");
+    }
+    // In it, wpm gives packages `apps\<name>` and nothing else. A longer path is no name.
+    if let Ok(name) = Path::new(&plain(folder)).strip_prefix(plain(apps)) {
+        manifest::package_name(&name.to_string_lossy())
+            .context("it is in wpm's own folder, and not where a package goes")?;
+        return Ok(true);
+    }
+    if within(folder, home) {
+        bail!("it is in wpm's own folder, and not where a package goes");
+    }
+    Ok(false)
+}
+
+/// Where a folder is, as the disk has it. For a link that is where the link is, and not where it leads.
+fn place(folder: &Path) -> PathBuf {
+    match (folder.parent(), folder.file_name()) {
+        (Some(above), Some(name)) if links::is_link(folder).unwrap_or(false) => {
+            on_disk(above).join(name)
+        }
+        _ => on_disk(folder),
+    }
+}
+
+/// Where the folder of a package leads, if that is a link.
+pub fn link_to(folder: &Path) -> Option<String> {
+    let link = links::is_link(folder).unwrap_or(false);
+    link.then(|| links::leads_to(folder))
 }
 
 /// A path without links and short names such as `PROGRA~1`, as far as it exists.
@@ -387,13 +428,14 @@ fn make_ready(
         plan.asset.name,
         size(plan.asset.size)
     ));
+    links::unlink(file).with_context(|| format!("cannot clear {}", file.display()))?;
     ctx.source.download(&plan.asset, file)?;
     let sum = sha256(file)?;
     if let Some(want) = plan.asset.sha256.as_ref().filter(|w| **w != sum) {
         bail!("{} is not the file that was released: its sha256 is {sum}, and it should be {want}. Nothing was installed.", plan.asset.name);
     }
 
-    let _ = std::fs::remove_dir_all(stage);
+    links::clear(stage).with_context(|| format!("cannot clear {}", stage.display()))?;
     std::fs::create_dir_all(stage).with_context(|| format!("cannot create {}", stage.display()))?;
     if plan.asset.name.to_lowercase().ends_with(".zip") {
         unzip(file, stage, m.install.strip, most_unpacked, MOST_ENTRIES)
@@ -414,6 +456,7 @@ fn leaves_room(plan: &Plan, old: Option<&Package>, stage: &Path) -> Result<()> {
     let there = old.into_iter().flat_map(|p| &p.config);
     // Only those in the folder are looked at.
     let there = there.filter_map(|f| paths::from_folder(&plan.path, f).ok());
+    let there = there.filter(|f| links::on_the_way(&plan.path, f).is_none());
     let there = there.filter(|f| plan.path.join(f).is_file());
     for f in plan.beside.iter().cloned().chain(there) {
         let above = f.ancestors().skip(1).filter(|a| *a != Path::new(""));
@@ -429,32 +472,31 @@ fn leaves_room(plan: &Plan, old: Option<&Package>, stage: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Copies the settings beside a program that moves over those of its new version. The old ones stay.
-fn bring_along(ctx: &Ctx, plan: &Plan, stage: &Path) -> Result<()> {
-    let Some(from) = &plan.moves_from else {
+/// Copies the settings in the folder a program leaves over those of its new version. The old ones stay.
+fn bring_along(ctx: &Ctx, plan: &Plan, from: Option<&Path>, stage: &Path) -> Result<()> {
+    let Some(from) = from else {
         return Ok(());
     };
     for f in &plan.beside {
         let (old, new) = (from.join(f), stage.join(f));
-        if !old.is_file() {
-            continue;
-        }
         // A link leads to a file that is not the package's.
-        let real = old.canonicalize();
-        if !real.is_ok_and(|real| same(&real, &on_disk(from).join(f))) {
+        if links::on_the_way(from, f).is_some() {
             (ctx.say)(&format!(
                 "Warning: {} is behind a link, and is not copied to the new folder.",
-                old.display()
+                links::shown(&old)
             ));
+            continue;
+        }
+        if !old.is_file() {
             continue;
         }
         if let Some(dir) = new.parent() {
             std::fs::create_dir_all(dir)?;
         }
         // One that is there can be read-only, and could not be written over.
-        let _ = std::fs::remove_file(&new);
+        let _ = links::remove_one(&new);
         std::fs::copy(&old, &new)
-            .with_context(|| format!("cannot copy the settings in {}", old.display()))?;
+            .with_context(|| format!("cannot copy the settings in {}", links::shown(&old)))?;
     }
     Ok(())
 }
@@ -469,20 +511,36 @@ fn apply_within(ctx: &Ctx, state: &mut Installed, plan: &Plan, most_unpacked: u6
     let m = &plan.manifest;
     let name = &m.name;
     let (cache, stage) = (ctx.home.join("cache"), ctx.home.join("stage").join(name));
-    std::fs::create_dir_all(&cache)
-        .with_context(|| format!("cannot create {}", cache.display()))?;
+    for own in [&cache, &ctx.home.join("stage")] {
+        // What is in there is deleted, and through a link that would be somebody else's.
+        if let Some(to) = link_to(own) {
+            links::remove_one(own).with_context(|| format!("cannot remove {}", own.display()))?;
+            (ctx.say)(&unlinked(own, &to));
+        }
+        std::fs::create_dir_all(own).with_context(|| format!("cannot create {}", own.display()))?;
+    }
     let file = cache.join(format!("{name}-{}", plan.asset.name));
 
     // All of the new version stands ready before the old one is touched.
     let old = state.packages.get(name).cloned();
+    // The folder it leaves behind. Where that is now, as it may be a link that is gone when this is needed again.
+    let leaves = old
+        .as_ref()
+        .filter(|old| plan.moves_from.is_some() || link_to(&old.path).is_some())
+        .filter(|old| is_packages(&ctx.home, &old.path).is_ok())
+        .map(|old| on_disk(&old.path));
     let ready = make_ready(ctx, plan, &file, &stage, most_unpacked).and_then(|sum| {
+        // One that was not there when the plan was made. The link of the version that is installed is replaced.
+        if (old.is_none() || plan.moves_from.is_some()) && links::is_link(&plan.path)? {
+            bail!(through_a_link(name, &plan.path));
+        }
         leaves_room(plan, old.as_ref(), &stage)?;
-        bring_along(ctx, plan, &stage)?;
+        bring_along(ctx, plan, leaves.as_deref(), &stage)?;
         Ok(sum)
     });
     if ready.is_err() {
-        let _ = std::fs::remove_dir_all(&stage);
-        let _ = std::fs::remove_file(&file);
+        let _ = links::clear(&stage);
+        let _ = links::remove_one(&file);
     }
     let sum = ready?;
 
@@ -493,7 +551,7 @@ fn apply_within(ctx: &Ctx, state: &mut Installed, plan: &Plan, most_unpacked: u6
         keep.extend(plan.beside.iter().map(|f| old.path.join(f)));
         retire(ctx, name, &old, &keep)?;
         // Once more, as a program can save its settings when it quits. The first copies are there if this fails.
-        if let Err(e) = bring_along(ctx, plan, &stage) {
+        if let Err(e) = bring_along(ctx, plan, leaves.as_deref(), &stage) {
             (ctx.say)(&format!("Warning: {e:#}"));
         }
         // It moves to another folder. What stays in this one is still its own, should it come back.
@@ -510,8 +568,8 @@ fn apply_within(ctx: &Ctx, state: &mut Installed, plan: &Plan, most_unpacked: u6
     std::fs::create_dir_all(&plan.path)
         .with_context(|| format!("cannot create {}", plan.path.display()))?;
     merge(&stage, &plan.path, &plan.config)?;
-    let _ = std::fs::remove_dir_all(&stage);
-    let _ = std::fs::remove_file(&file);
+    let _ = links::clear(&stage);
+    let _ = links::remove_one(&file);
 
     let bin = ctx.home.join("bin");
     for (b, shim) in m.install.bin.iter().zip(&plan.shims) {
@@ -563,7 +621,24 @@ fn apply_within(ctx: &Ctx, state: &mut Installed, plan: &Plan, most_unpacked: u6
 
 /// Whether purging a package deletes this settings file of it: only when it is in the package's own folder.
 pub fn purged(home: &Path, p: &Package, file: &Path) -> bool {
-    is_packages(home, &p.path).is_ok() && belongs(file, &p.path)
+    is_packages(home, &p.path).is_ok()
+        && belongs(file, &p.path)
+        && link_to(&p.path).is_none()
+        && behind_link(p, file).is_none()
+}
+
+/// The link in a package's folder that a settings file is behind. A file that is a link itself is not behind one.
+pub fn behind_link(p: &Package, file: &Path) -> Option<PathBuf> {
+    let inside = paths::from_folder(&p.path, file).ok()?;
+    links::on_the_way(&p.path, inside.parent()?)
+}
+
+/// What to say of a link that was removed.
+fn unlinked(link: &Path, to: &str) -> String {
+    format!(
+        "{} was a link to {to}. The link is removed, and nothing there was touched.",
+        link.display()
+    )
 }
 
 /// Takes a package off the computer. The user's settings stay unless `purge` says otherwise,
@@ -644,13 +719,13 @@ fn forget_gone(home: &Path, state: &mut Installed) {
     });
 }
 
-/// Lists the files in a folder and the folders in it. Links to folders are not followed and not listed.
+/// Lists the files and the links in a folder and the folders in it. Links are not followed.
 fn list(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     for e in std::fs::read_dir(dir)? {
         let p = e?.path();
-        if !p.is_dir() {
+        if links::is_link(&p)? || !p.is_dir() {
             out.push(p);
-        } else if !p.is_symlink() {
+        } else {
             list(&p, out)?;
         }
     }
@@ -683,7 +758,7 @@ fn retire(ctx: &Ctx, name: &str, p: &Package, keep: &[PathBuf]) -> Result<()> {
     for s in &p.shims {
         // Read from the same file: a name that leads out of the folder would delete somebody else's file.
         if paths::is_shim(s) {
-            let _ = std::fs::remove_file(bin.join(s));
+            let _ = links::remove_one(&bin.join(s));
         } else {
             (ctx.say)(&format!(
                 "Warning: `{s}` is written down as a command file of {name}, and wpm gives no file such a name. It is not deleted. If it is in {}, delete it yourself.",
@@ -691,15 +766,33 @@ fn retire(ctx: &Ctx, name: &str, p: &Package, keep: &[PathBuf]) -> Result<()> {
             ));
         }
     }
-    if there
-        && wipe(&p.path, keep).with_context(|| {
-            format!(
-                "cannot remove the files of {name} in {}. Is it still running?",
-                p.path.display()
-            )
-        })?
-    {
-        let _ = std::fs::remove_dir(&p.path);
+    if own.is_err() {
+        return Ok(());
+    }
+    let failed = || {
+        format!(
+            "cannot remove the files of {name} in {}. Is it still running?",
+            p.path.display()
+        )
+    };
+    // Looked at only now: the command that just ran could have put a link there.
+    if links::is_link(&p.path).with_context(failed)? {
+        let to = links::leads_to(&p.path);
+        links::remove_one(&p.path).with_context(failed)?;
+        (ctx.say)(&unlinked(&p.path, &to));
+    } else if p.path.is_dir() {
+        for file in &p.config {
+            if let Some(link) = behind_link(p, file).filter(|link| !kept(keep, link)) {
+                (ctx.say)(&format!(
+                    "Warning: the settings in {} stay where they are, in {}. The link that leads there is removed.",
+                    file.display(),
+                    links::leads_to(&link)
+                ));
+            }
+        }
+        if wipe(&p.path, keep).with_context(failed)? {
+            let _ = std::fs::remove_dir(&p.path);
+        }
     }
     Ok(())
 }
@@ -714,39 +807,50 @@ fn only(dir: &Path, keep: &[PathBuf]) -> bool {
         let Ok(p) = e.map(|e| e.path()) else {
             return false;
         };
-        if p.is_dir() && !p.is_symlink() {
-            only(&p, keep)
-        } else {
-            kept(keep, &p)
+        match links::is_link(&p) {
+            Ok(false) if p.is_dir() => only(&p, keep),
+            _ => kept(keep, &p),
         }
     })
 }
 
-/// Empties a folder except for the files in `keep`. `true` when nothing is left in it.
+/// Empties a folder except for the files in `keep`. `true` when nothing is left in it. A link in it is removed,
+/// or kept if it is in `keep`, and never gone through.
 fn wipe(dir: &Path, keep: &[PathBuf]) -> Result<bool> {
     let mut empty = true;
     for e in std::fs::read_dir(dir)? {
         let p = e?.path();
         if kept(keep, &p) {
             empty = false;
-        } else if p.is_dir() && !p.is_symlink() {
+        } else if !links::is_link(&p)? && p.is_dir() {
             if wipe(&p, keep)? {
                 std::fs::remove_dir(&p)?;
             } else {
                 empty = false;
             }
         } else {
-            std::fs::remove_file(&p).with_context(|| format!("{}", p.display()))?;
+            links::remove_one(&p).with_context(|| format!("{}", p.display()))?;
         }
     }
     Ok(empty)
 }
 
-/// Moves what is in `from` into `to`. A file in `keep` that is there already stays as it is.
+/// Moves what is in `from` into `to`. A file in `keep` that is there already stays as it is, and so does a link.
+/// Nothing is written through a link.
 fn merge(from: &Path, to: &Path, keep: &[PathBuf]) -> Result<()> {
     for e in std::fs::read_dir(from)? {
         let e = e?;
         let (src, dst) = (e.path(), to.join(e.file_name()));
+        // No zip puts a link there, so it is another program's.
+        if links::is_link(&src)? {
+            continue;
+        }
+        if links::is_link(&dst)? {
+            if kept(keep, &dst) {
+                continue;
+            }
+            links::remove_one(&dst).with_context(|| format!("{}", dst.display()))?;
+        }
         if src.is_dir() {
             std::fs::create_dir_all(&dst)?;
             merge(&src, &dst, keep)?;
@@ -801,6 +905,7 @@ fn shim_text(program: &Path, windows: bool) -> Result<String> {
 }
 
 fn write_shim(shim: &Path, program: &Path) -> Result<()> {
+    links::unlink(shim)?;
     std::fs::write(shim, shim_text(program, cfg!(windows))?)?;
     #[cfg(not(windows))]
     {

@@ -38,4 +38,8 @@
 - Whatever `installed.toml` says, `wpm remove` and `wpm update` do not empty wpm's own folder, or anything in it but
   the folder of one package. A package with such a folder written down is still removed from the list, with a
   warning that names the folder.
+- wpm no longer deletes, installs or copies through a link (a junction or a symbolic link). A link in a package's
+  folder is removed without touching what it leads to, where removal and updates used to fail. When the folder of a
+  package is a link itself, only the link is removed, and wpm says where it led; before, the folder it led to was
+  emptied. The same goes for wpm's `stage` and `cache`. wpm's own folder, `apps` and `bin` can still be links.
 - `WPM_HOME` cannot be a folder on a network.

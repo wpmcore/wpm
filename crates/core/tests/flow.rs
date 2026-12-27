@@ -726,14 +726,402 @@ fn a_record_that_cannot_be_right_opens_no_folder() {
 fn link_folder(link: &Path, to: &Path) {
     #[cfg(unix)]
     std::os::unix::fs::symlink(to, link).unwrap();
+    // `mklink` takes a slash for the start of an option.
     #[cfg(windows)]
     assert!(std::process::Command::new("cmd")
         .args(["/c", "mklink", "/J"])
-        .args([link, to])
+        .args([link, to].map(|p| p.components().collect::<PathBuf>()))
         .stdout(std::process::Stdio::null())
         .status()
         .unwrap()
         .success());
+}
+
+/// A symbolic link. `false` on a Windows where this account may not make one, as only some may.
+fn symlink(link: &Path, to: &Path) -> bool {
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(to, link);
+    #[cfg(windows)]
+    let made = if to.is_dir() {
+        std::os::windows::fs::symlink_dir(to, link)
+    } else {
+        std::os::windows::fs::symlink_file(to, link)
+    };
+    match made {
+        Ok(()) => true,
+        Err(e) if cfg!(windows) && e.raw_os_error() == Some(1314) => false,
+        Err(e) => panic!("{}: {e}", link.display()),
+    }
+}
+
+fn remove_link(link: &Path) {
+    if cfg!(windows) {
+        std::fs::remove_dir(link).unwrap();
+    } else {
+        std::fs::remove_file(link).unwrap();
+    }
+}
+
+type MakeLink = fn(&Path, &Path);
+
+/// The links to folders that can be made here: a junction on Windows, and a symbolic link.
+fn kinds_of_links() -> Vec<MakeLink> {
+    let mut all: Vec<MakeLink> = vec![link_folder];
+    let d = tempfile::tempdir().unwrap();
+    if cfg!(windows) && symlink(&d.path().join("link"), d.path()) {
+        all.push(|link, to| assert!(symlink(link, to)));
+    }
+    all
+}
+
+/// A folder of the user, with files that have the names of a package's, and of wpm's own.
+fn years_of_work(w: &World) -> PathBuf {
+    let far = w.dir.path().join("years of work");
+    for f in [
+        "tool",
+        "config.toml",
+        "data/a.toml",
+        "pad/tool",
+        "pad-pad-1.zip",
+        "pad-pad-2.zip",
+    ] {
+        let f = far.join(f);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, "work").unwrap();
+    }
+    far
+}
+
+fn is_link(p: &Path) -> bool {
+    p.symlink_metadata().is_ok_and(|m| m.is_symlink())
+}
+
+/// What the user can do with an installed package.
+const WAYS: [&str; 3] = ["remove", "purge", "update"];
+
+/// Does one of `WAYS` with `pad`, and gives back what wpm said. It has to work.
+fn go(w: &World, way: &str) -> String {
+    let said = saying(w, |ctx, state| match way {
+        "update" => {
+            let r = install::plan(ctx, state, &[Repo::parse("ada/pad@v2").unwrap()]).unwrap();
+            install::apply(ctx, state, &r.plans[0]).unwrap();
+        }
+        _ => install::remove(ctx, state, "pad", way == "purge").unwrap(),
+    });
+    let tag = w.state().packages.get("pad").map(|p| p.tag.clone());
+    assert_eq!(tag.as_deref(), (way == "update").then_some("v2"), "{way}");
+    said
+}
+
+#[test]
+fn a_link_inside_a_package_goes_and_what_it_leads_to_stays() {
+    for link in kinds_of_links() {
+        for way in WAYS {
+            let w = World::new();
+            let (dir, far) = (w.apps().join("pad"), years_of_work(&w));
+            pad(&w, "v1", "'config.toml'");
+            pad(&w, "v2", "'config.toml'");
+            install(&w, &["ada/pad@v1"]).unwrap();
+            // One beside the program, one deeper, and one that leads nowhere any more.
+            let nowhere = w.dir.path().join("nowhere");
+            std::fs::create_dir(&nowhere).unwrap();
+            let links = ["link", "data/link", "broken"].map(|l| dir.join(l));
+            link(&links[0], &far);
+            link(&links[1], &far);
+            link(&links[2], &nowhere);
+            std::fs::remove_dir(&nowhere).unwrap();
+            // A second name of a file is a file like any other.
+            std::fs::hard_link(far.join("tool"), dir.join("hard")).unwrap();
+            let before = all_files_in(&far);
+            go(&w, way);
+            assert_eq!(all_files_in(&far), before, "{way}");
+            assert!(!links.iter().any(|l| is_link(l)), "{way}");
+            assert!(!dir.join("hard").exists());
+            assert_eq!(dir.exists(), way != "purge");
+        }
+    }
+}
+
+#[test]
+fn a_package_folder_that_is_a_link_is_not_emptied() {
+    for link in kinds_of_links() {
+        for way in WAYS {
+            for (there, by_0_1_1) in [(true, false), (true, true), (false, false)] {
+                let w = World::new();
+                let (new, far) = (w.apps().join("pad"), years_of_work(&w));
+                pad(&w, "v1", "'config.toml'");
+                pad(&w, "v2", "'config.toml', 'data/a.toml', 'data/b.toml'");
+                install(&w, &["ada/pad@v1"]).unwrap();
+                std::fs::remove_dir_all(&new).unwrap();
+                let mut dir = new.clone();
+                if by_0_1_1 {
+                    dir = w.dir.path().join("tools").join("pad");
+                    std::fs::create_dir(dir.parent().unwrap()).unwrap();
+                    let mut state = w.state();
+                    let p = state.packages.get_mut("pad").unwrap();
+                    p.path = dir.clone();
+                    p.config = vec![dir.join("config.toml")];
+                    state.save(&w.home()).unwrap();
+                }
+                link(&dir, &far);
+                let before = all_files_in(&far);
+                let away = w.dir.path().join("away");
+                if !there {
+                    std::fs::rename(&far, &away).unwrap();
+                }
+                let said = go(&w, way);
+                let left = all_files_in(if there { &far } else { &away });
+                let names = |all: BTreeMap<PathBuf, String>| all.into_values().collect::<Vec<_>>();
+                assert_eq!(names(left), names(before), "{way}");
+                assert!(!is_link(&dir) && !is_link(&new), "{way}");
+                let line = said
+                    .lines()
+                    .filter(|l| l.contains("nothing there was touched"));
+                let line: Vec<&str> = line.collect();
+                assert_eq!(line.len(), 1, "{said}");
+                let far = far.display().to_string();
+                assert!(
+                    line[0].contains(&far) && line[0].contains(&dir.display().to_string()),
+                    "{said}"
+                );
+                assert!(w.state().leftovers.is_empty());
+                assert_eq!(new.exists(), way == "update");
+                if way == "update" {
+                    // The settings came along, as far as there were any.
+                    let mine = if there { "work" } else { "v2" };
+                    assert_eq!(settings_in(&new), [mine, mine, "v2"]);
+                    assert_eq!(read(new.join("tool")), "v2");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_package_folder_that_leads_to_wpms_own_is_only_a_link() {
+    for link in kinds_of_links() {
+        for way in WAYS {
+            let w = World::new();
+            pad(&w, "v1", "");
+            pad(&w, "v2", "");
+            w.release(
+                "ada/other",
+                "v1",
+                &wpm("other", ""),
+                "other-1.zip",
+                &[("a", "")],
+            );
+            install(&w, &["ada/pad@v1", "ada/other"]).unwrap();
+            let dir = w.apps().join("pad");
+            std::fs::remove_dir_all(&dir).unwrap();
+            link(&dir, &w.home());
+            assert!(go(&w, way).contains("nothing there was touched"));
+            assert!(!is_link(&dir) && w.apps().join("other").join("a").is_file());
+            assert!(w.home().join("installed.toml").is_file());
+        }
+    }
+}
+
+#[test]
+fn stage_and_cache_are_not_cleaned_up_through_a_link() {
+    for link in kinds_of_links() {
+        for place in [
+            "stage",
+            "cache",
+            "stage/pad",
+            "stage/pad/in",
+            "cache/pad-pad-1.zip",
+        ] {
+            for whole in [true, false] {
+                let w = World::new();
+                let far = years_of_work(&w);
+                pad(&w, "v1", "");
+                if !whole {
+                    let zip = w.dir.path().join("source/ada/pad/v1/pad-1.zip");
+                    std::fs::write(zip, "not a zip").unwrap();
+                }
+                let at = w.home().join(place);
+                std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+                link(&at, &far);
+                let before = all_files_in(&far);
+                assert_eq!(install(&w, &["ada/pad"]).is_ok(), whole, "{place}");
+                assert_eq!(all_files_in(&far), before, "{place}");
+                assert!(!is_link(&at), "{place}");
+                assert_eq!(w.apps().join("pad").join("tool").is_file(), whole);
+            }
+        }
+    }
+}
+
+#[test]
+fn nothing_is_installed_through_a_link() {
+    for link in kinds_of_links() {
+        let w = World::new();
+        let (dir, empty) = (w.apps().join("pad"), w.dir.path().join("empty"));
+        pad(&w, "v1", "");
+        std::fs::create_dir_all(w.apps()).unwrap();
+        std::fs::create_dir(&empty).unwrap();
+        link(&dir, &empty);
+        let e = planned(&w, &["ada/pad"]).expect_err("it was planned");
+        assert!(e.to_string().contains("is a link to"), "{e}");
+        assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0);
+        assert!(is_link(&dir) && w.state().packages.is_empty());
+        // Nor through one that turns up while the user reads the plan.
+        remove_link(&dir);
+        saying(&w, |ctx, state| {
+            let r = install::plan(ctx, state, &[Repo::parse("ada/pad").unwrap()]).unwrap();
+            link(&dir, &empty);
+            let e = install::apply(ctx, state, &r.plans[0]).unwrap_err();
+            assert!(e.to_string().contains("is a link to"), "{e}");
+        });
+        assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0);
+        assert!(is_link(&dir) && w.state().packages.is_empty());
+    }
+}
+
+#[test]
+fn links_higher_up_keep_working() {
+    for link in kinds_of_links() {
+        for place in ["", "apps", "bin"] {
+            let w = World::new();
+            let at: PathBuf = w.home().join(place).components().collect();
+            let drive = w.dir.path().join("drive");
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::create_dir(&drive).unwrap();
+            link(&at, &drive);
+            let text = wpm("pad", "") + "bin = ['tool']\n[config]\nfiles = ['config.toml']\n";
+            for tag in ["v1", "v2"] {
+                let asset = format!("pad-{}.zip", &tag[1..]);
+                let files = [("tool", tag), ("config.toml", tag)];
+                w.release("ada/pad", tag, &text, &asset, &files);
+            }
+            install(&w, &["ada/pad@v1"]).unwrap();
+            assert!(std::fs::read_dir(&drive).unwrap().count() > 0);
+            std::fs::write(w.apps().join("pad").join("config.toml"), "mine").unwrap();
+            for way in ["update", "remove"] {
+                assert!(!go(&w, way).contains("link"));
+                assert_eq!(read(w.apps().join("pad").join("config.toml")), "mine");
+            }
+            install(&w, &["ada/pad@v1"]).unwrap();
+            go(&w, "purge");
+            assert!(is_link(&at) && !w.apps().join("pad").exists());
+        }
+    }
+}
+
+#[test]
+fn settings_behind_a_link_stay_where_they_are() {
+    for link in kinds_of_links() {
+        for way in WAYS {
+            let w = World::new();
+            let (dir, far) = (w.apps().join("pad"), years_of_work(&w));
+            pad(&w, "v1", "'data/a.toml'");
+            pad(&w, "v2", "'data/a.toml'");
+            install(&w, &["ada/pad@v1"]).unwrap();
+            std::fs::remove_dir_all(dir.join("data")).unwrap();
+            link(&dir.join("data"), &far.join("data"));
+            let before = all_files_in(&far);
+            let said = go(&w, way);
+            assert_eq!(all_files_in(&far), before, "{way}");
+            assert!(!is_link(&dir.join("data")));
+            // The user has to know where they are now.
+            assert!(
+                said.contains(&far.join("data").display().to_string()),
+                "{said}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_link_that_is_a_setting_is_kept_like_one() {
+    for link in kinds_of_links() {
+        let w = World::new();
+        let (dir, far) = (w.apps().join("pad"), years_of_work(&w));
+        for tag in ["v1", "v2"] {
+            let text = wpm("pad", "") + "[config]\nfiles = ['data']\n";
+            let asset = format!("pad-{}.zip", &tag[1..]);
+            w.release("ada/pad", tag, &text, &asset, &[("tool", tag)]);
+        }
+        install(&w, &["ada/pad@v1"]).unwrap();
+        link(&dir.join("data"), &far);
+        let before = all_files_in(&far);
+        go(&w, "update");
+        go(&w, "remove");
+        assert!(is_link(&dir.join("data")) && !dir.join("tool").exists());
+        // It was written down, so the package can come back to it.
+        install(&w, &["ada/pad@v1"]).unwrap();
+        assert!(is_link(&dir.join("data")));
+        go(&w, "purge");
+        assert!(!dir.exists());
+        assert_eq!(all_files_in(&far), before);
+    }
+}
+
+#[test]
+fn a_version_that_brings_a_folder_does_not_write_it_through_a_link() {
+    for link in kinds_of_links() {
+        let w = World::new();
+        let (data, far) = (w.apps().join("pad").join("data"), years_of_work(&w));
+        let text = wpm("pad", "") + "[config]\nfiles = ['data']\n";
+        w.release("ada/pad", "v1", &text, "pad-1.zip", &[("tool", "v1")]);
+        // To the new version these are no settings any more, but files of its own.
+        pad(&w, "v2", "");
+        install(&w, &["ada/pad@v1"]).unwrap();
+        link(&data, &far.join("data"));
+        let before = all_files_in(&far);
+        go(&w, "update");
+        assert_eq!(all_files_in(&far), before);
+        assert!(!is_link(&data));
+        assert_eq!(read(data.join("a.toml")), "v2");
+    }
+}
+
+#[test]
+fn nothing_is_written_through_a_link_to_a_file() {
+    let w = World::new();
+    let work = years_of_work(&w).join("tool");
+    if !symlink(&w.dir.path().join("try"), &work) {
+        eprintln!("not tried: this account cannot make symbolic links");
+        return;
+    }
+    let text = |t: &str| wpm("pad", "") + "bin = ['tool']\n[config]\nfiles = ['config.toml']\n" + t;
+    for tag in ["v1", "v2"] {
+        let asset = format!("pad-{}.zip", &tag[1..]);
+        w.release(
+            "ada/pad",
+            tag,
+            &text(""),
+            &asset,
+            &[("tool", tag), ("other", tag)],
+        );
+    }
+    let (home, dir) = (w.home(), w.apps().join("pad"));
+    let shim = home
+        .join("bin")
+        .join(if cfg!(windows) { "tool.cmd" } else { "tool" });
+    for d in ["cache", "bin"] {
+        std::fs::create_dir_all(home.join(d)).unwrap();
+    }
+    for l in [
+        home.join("cache/pad-pad-1.zip"),
+        home.join("installed.toml.new"),
+        shim.clone(),
+    ] {
+        assert!(symlink(&l, &work));
+    }
+    install(&w, &["ada/pad@v1"]).unwrap();
+    assert_eq!(read(&work), "work");
+    assert!(!is_link(&shim) && !is_link(&home.join("installed.toml")));
+    // Two in its folder: a file of the package, and the user's settings.
+    std::fs::remove_file(dir.join("other")).unwrap();
+    assert!(symlink(&dir.join("other"), &work) && symlink(&dir.join("config.toml"), &work));
+    go(&w, "update");
+    assert_eq!(read(dir.join("other")), "v2");
+    assert!(is_link(&dir.join("config.toml")) && !is_link(&dir.join("other")));
+    go(&w, "purge");
+    assert!(!dir.exists());
+    assert_eq!(read(&work), "work");
 }
 
 #[test]
@@ -1083,6 +1471,10 @@ fn a_stored_folder_on_a_network_or_a_device_is_not_emptied() {
 
 /// Every file of this world and what is in it, but for the list of what is installed.
 fn all_files(w: &World) -> BTreeMap<PathBuf, String> {
+    all_files_in(w.dir.path())
+}
+
+fn all_files_in(dir: &Path) -> BTreeMap<PathBuf, String> {
     fn add(dir: &Path, all: &mut BTreeMap<PathBuf, String>) {
         for e in std::fs::read_dir(dir).unwrap() {
             let p = e.unwrap().path();
@@ -1098,7 +1490,7 @@ fn all_files(w: &World) -> BTreeMap<PathBuf, String> {
         }
     }
     let mut all = BTreeMap::new();
-    add(w.dir.path(), &mut all);
+    add(dir, &mut all);
     all
 }
 

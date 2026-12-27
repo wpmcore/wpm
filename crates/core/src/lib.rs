@@ -12,6 +12,7 @@
 pub mod github;
 pub mod install;
 pub mod limits;
+mod links;
 pub mod source;
 pub mod state;
 mod unpack;

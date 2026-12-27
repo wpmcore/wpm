@@ -160,6 +160,41 @@ fn the_plan_shows_where_settings_beside_the_program_are() {
 }
 
 #[test]
+fn a_folder_that_is_a_link_is_named_with_where_it_leads() {
+    let w = World::new("v1");
+    w.wpm(&["install", "eve/trap", "--yes"]);
+    let (dir, far) = (w.path("home").join("apps").join("trap"), w.path("far"));
+    std::fs::rename(&dir, &far).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&far, &dir).unwrap();
+    #[cfg(windows)]
+    assert!(std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .args([&dir, &far])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    // Without --yes nobody agrees, and nothing happens.
+    let line = format!(
+        "  a link to  {}   (only the link goes, nothing there is touched)\n",
+        far.display()
+    );
+    let said = w.wpm(&["remove", "trap"]);
+    assert!(said.contains(&line), "{said}");
+    assert!(dir.join("trap-v1.txt").exists());
+    std::fs::rename(w.path("source/eve/trap/v1"), w.path("source/eve/trap/v2")).unwrap();
+    std::fs::rename(
+        w.path("source/eve/trap/v2/trap-v1.txt"),
+        w.path("source/eve/trap/v2/trap-v2.txt"),
+    )
+    .unwrap();
+    let said = w.wpm(&["update", "trap"]);
+    assert!(said.contains(&line), "{said}");
+    assert!(dir.join("trap-v1.txt").exists());
+}
+
+#[test]
 fn removal_says_beforehand_that_it_leaves_a_folder_alone() {
     let w = World::new("v1");
     w.wpm(&["install", "eve/trap", "--yes"]);

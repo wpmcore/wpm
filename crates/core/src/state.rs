@@ -1,5 +1,6 @@
 //! What is installed. One file in wpm's folder; everything `remove` and `update` need is in it,
 //! so that they work without asking GitHub.
+use crate::links;
 use crate::manifest::{is_tag, toml_error};
 use crate::paths::{self, Settings};
 use anyhow::{Context, Result};
@@ -91,6 +92,7 @@ impl Installed {
         std::fs::create_dir_all(home)
             .with_context(|| format!("cannot create {}", home.display()))?;
         let (f, new) = (Self::file(home), home.join("installed.toml.new"));
+        links::unlink(&new).with_context(|| format!("cannot write {}", new.display()))?;
         std::fs::write(&new, toml::to_string_pretty(self)?)
             .with_context(|| format!("cannot write {}", new.display()))?;
         std::fs::rename(&new, &f).with_context(|| format!("cannot write {}", f.display()))?;

@@ -152,6 +152,7 @@ fn run(cli: Cli) -> Result<()> {
                 if let Err(e) = install::is_packages(&ctx.home, &p.path) {
                     line!("  not touched, as that cannot be its folder: {e:#}");
                 }
+                show_link(install::link_to(&p.path));
                 if let Some(c) = &p.remove_run {
                     line!("  runs       {c}");
                 }
@@ -269,6 +270,13 @@ fn install(ctx: &Ctx, state: &mut Installed, wanted: &[Repo], yes: bool) -> Resu
     Ok(())
 }
 
+/// Says that the folder just named is a link.
+fn show_link(to: Option<String>) {
+    if let Some(to) = to {
+        line!("  a link to  {to}   (only the link goes, nothing there is touched)");
+    }
+}
+
 /// What a plan would do, for the user to read before agreeing.
 fn show(p: &Plan) {
     let m = &p.manifest;
@@ -299,6 +307,7 @@ fn show(p: &Plan) {
     if let Some(old) = &p.moves_from {
         line!("  moves from {}", old.display());
     }
+    show_link(p.link_to.clone());
     let lines = [
         ("runs     ", &m.install.run),
         ("starts   ", &m.install.start),
