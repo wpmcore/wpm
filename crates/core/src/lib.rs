@@ -5,8 +5,15 @@
 //!
 //! This crate plans and carries out installs, updates and removals. The `.wpm` file itself is read
 //! by `wpm-manifest`, whose modules are passed on here.
+//!
+//! Nothing here writes to the terminal. What there is to say goes through `Ctx::say` or an error, and
+//! may hold any character a package put there: whoever shows it cleans it with `text::clean`.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
 pub mod github;
 pub mod install;
+pub mod limits;
+mod links;
 pub mod source;
 pub mod state;
-pub use wpm_manifest::{manifest, paths};
+mod unpack;
+pub use wpm_manifest::{manifest, paths, text};

@@ -1073,6 +1073,7 @@ version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
+ "tempfile",
  "windows-version",
  "wpm-core",
 ]

@@ -1,12 +1,16 @@
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+mod out;
+
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use std::io::{IsTerminal, Write};
+use out::line;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use wpm_core::github::{GitHub, TOPIC};
 use wpm_core::install::{self, Ctx, Plan};
 use wpm_core::manifest::{self, Manifest, Repo};
 use wpm_core::paths::{self, system_env};
-use wpm_core::source::{Folder, Source};
+use wpm_core::source::{manifest_file, Folder, Source};
 use wpm_core::state::Installed;
 
 /// A package manager for the tools that make Windows better.
@@ -34,7 +38,7 @@ enum Cmd {
     Remove {
         #[arg(required = true)]
         names: Vec<String>,
-        /// Remove the settings too
+        /// Remove the settings in the package's folder too
         #[arg(long)]
         purge: bool,
         /// Do not ask before going ahead
@@ -72,7 +76,7 @@ enum Cmd {
 
 fn main() {
     if let Err(e) = run(Cli::parse()) {
-        eprintln!("error: {e:#}");
+        out::write_error(&format!("{e:#}"));
         std::process::exit(1);
     }
 }
@@ -89,7 +93,7 @@ fn source() -> Result<Box<dyn Source>> {
     Ok(match system_env("WPM_SOURCE") {
         Some(dir) => Box::new(Folder(dir.into())),
         None => Box::new(GitHub::new(
-            system_env("GITHUB_TOKEN").or_else(|| system_env("GH_TOKEN")),
+            paths::TOKEN_VARIABLES.iter().find_map(|n| system_env(n)),
         )?),
     })
 }
@@ -108,7 +112,7 @@ fn run(cli: Cli) -> Result<()> {
         env: &system_env,
         build: build(),
         run: true,
-        say: &|m| println!("  {m}"),
+        say: &|m| line!("  {m}"),
     };
     let mut state = Installed::load(&ctx.home)?;
     match cli.cmd {
@@ -126,7 +130,7 @@ fn run(cli: Cli) -> Result<()> {
                 names
             };
             if names.is_empty() {
-                println!("Nothing is installed.");
+                line!("Nothing is installed.");
                 return Ok(());
             }
             let wanted = names
@@ -143,15 +147,23 @@ fn run(cli: Cli) -> Result<()> {
                 let Some(p) = state.packages.get(n) else {
                     bail!("{n} is not installed. `wpm list` shows what is.")
                 };
-                println!("{n} {}", p.tag);
-                println!("  folder     {}", p.path.display());
+                line!("{n} {}", p.tag);
+                line!("  folder     {}", p.path.display());
+                if let Err(e) = install::is_packages(&ctx.home, &p.path) {
+                    line!("  not touched, as that cannot be its folder: {e:#}");
+                }
+                show_link(install::link_to(&p.path));
                 if let Some(c) = &p.remove_run {
-                    println!("  runs       {c}");
+                    line!("  runs       {c}");
                 }
                 for c in &p.config {
-                    println!(
+                    line!(
                         "  {}  {}",
-                        if purge { "deletes  " } else { "keeps    " },
+                        if purge && install::purged(&ctx.home, p, c) {
+                            "deletes  "
+                        } else {
+                            "keeps    "
+                        },
                         c.display()
                     );
                 }
@@ -160,47 +172,52 @@ fn run(cli: Cli) -> Result<()> {
                 return Ok(());
             }
             for n in &names {
-                println!("Removing {n}");
+                line!("Removing {n}");
                 install::remove(&ctx, &mut state, n, purge)?;
             }
-            println!("Done.");
+            line!("Done.");
             Ok(())
         }
         Cmd::List => {
             if state.packages.is_empty() {
-                println!("Nothing is installed. Try: wpm search");
+                line!("Nothing is installed. Try: wpm search");
             }
             let wide = state.packages.keys().map(|n| n.len()).max().unwrap_or(0);
             for (n, p) in &state.packages {
-                println!("{n:wide$}  {:10}  {}", p.tag, p.repo);
+                line!("{n:wide$}  {:10}  {}", p.tag, p.repo);
             }
             Ok(())
         }
         Cmd::Info { package } => {
             if let Some(p) = state.packages.get(&package) {
-                println!("{package} {}  ({})", p.tag, p.repo);
+                line!("{package} {}  ({})", p.tag, p.repo);
                 if !p.description.is_empty() {
-                    println!("  {}", p.description);
+                    line!("  {}", p.description);
                 }
-                println!("  folder     {}", p.path.display());
-                println!("  file       {}, sha256 {}", p.asset, p.sha256);
+                line!("  folder     {}", p.path.display());
+                line!("  file       {}, sha256 {}", p.asset, p.sha256);
                 for (what, list) in [
                     ("commands ", &p.shims),
                     ("is a     ", &p.provides),
                     ("needs    ", &p.depends),
                 ] {
                     if !list.is_empty() {
-                        println!("  {what}  {}", list.join(", "));
+                        line!("  {what}  {}", list.join(", "));
                     }
                 }
                 for c in &p.config {
-                    println!("  settings   {}", c.display());
+                    line!("  settings   {}", c.display());
                 }
                 return Ok(());
             }
+            // As if nothing were installed, but settings a removed package left are still its own.
+            let fresh = Installed {
+                leftovers: state.leftovers.clone(),
+                ..Installed::default()
+            };
             let r = install::plan(
                 &ctx,
-                &Installed::default(),
+                &fresh,
                 &[Repo::parse(&package).context("not an installed package either")?],
             )?;
             r.plans.iter().for_each(show);
@@ -209,13 +226,11 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Search { words } => {
             let found = ctx.source.search(&words.join(" "))?;
             if found.is_empty() {
-                println!(
-                    "Nothing found. Packages are repositories on GitHub with the topic {TOPIC}."
-                );
+                line!("Nothing found. Packages are repositories on GitHub with the topic {TOPIC}.");
             }
             let wide = found.iter().map(|f| f.repo.len()).max().unwrap_or(0);
             for f in found {
-                println!("{:wide$}  ★{:<5} {}", f.repo, f.stars, f.description);
+                line!("{:wide$}  ★{:<5} {}", f.repo, f.stars, f.description);
             }
             Ok(())
         }
@@ -226,7 +241,7 @@ fn run(cli: Cli) -> Result<()> {
 fn install(ctx: &Ctx, state: &mut Installed, wanted: &[Repo], yes: bool) -> Result<()> {
     let r = install::plan(ctx, state, wanted)?;
     for c in &r.current {
-        println!("{c} is installed already.");
+        line!("{c} is installed already.");
     }
     if r.plans.is_empty() {
         return Ok(());
@@ -236,50 +251,63 @@ fn install(ctx: &Ctx, state: &mut Installed, wanted: &[Repo], yes: bool) -> Resu
         return Ok(());
     }
     for p in &r.plans {
-        println!("{} {}", p.manifest.name, p.tag);
+        line!("{} {}", p.manifest.name, p.tag);
         install::apply(ctx, state, p)?;
     }
-    println!("Done.");
+    line!("Done.");
     let bin = ctx.home.join("bin");
     let on_path =
         std::env::var_os("PATH").is_some_and(|v| std::env::split_paths(&v).any(|d| d == bin));
     if !on_path && r.plans.iter().any(|p| !p.shims.is_empty()) {
-        println!(
-            "\nTo use the new commands from any terminal, put wpm's bin folder on your PATH once:"
-        );
+        line!("");
+        line!("To use the new commands from any terminal, put wpm's bin folder on your PATH once:");
         if cfg!(windows) {
-            println!("  [Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path', 'User') + ';{}', 'User')", bin.display());
+            line!("  [Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path', 'User') + ';{}', 'User')", bin.display());
         } else {
-            println!("  export PATH=\"$PATH:{}\"", bin.display());
+            line!("  export PATH=\"$PATH:{}\"", bin.display());
         }
     }
     Ok(())
+}
+
+/// Says that the folder just named is a link.
+fn show_link(to: Option<String>) {
+    if let Some(to) = to {
+        line!("  a link to  {to}   (only the link goes, nothing there is touched)");
+    }
 }
 
 /// What a plan would do, for the user to read before agreeing.
 fn show(p: &Plan) {
     let m = &p.manifest;
     match &p.from {
-        Some(from) => println!(
+        Some(from) => line!(
             "{} {from} → {}  ({}/{})",
-            m.name, p.tag, p.repo.owner, p.repo.name
+            m.name,
+            p.tag,
+            p.repo.owner,
+            p.repo.name
         ),
-        None => println!("{} {}  ({}/{})", m.name, p.tag, p.repo.owner, p.repo.name),
+        None => line!("{} {}  ({}/{})", m.name, p.tag, p.repo.owner, p.repo.name),
     }
     if !m.description.is_empty() {
-        println!("  {}", m.description);
+        line!("  {}", m.description);
     }
     let checked = if p.asset.sha256.is_some() {
         "checked against the release's sha256"
     } else {
         "the release publishes no checksum"
     };
-    println!(
+    line!(
         "  file       {}, {}, {checked}",
         p.asset.name,
         install::size(p.asset.size)
     );
-    println!("  folder     {}", p.path.display());
+    line!("  folder     {}", p.path.display());
+    if let Some(old) = &p.moves_from {
+        line!("  moves from {}", old.display());
+    }
+    show_link(p.link_to.clone());
     let lines = [
         ("runs     ", &m.install.run),
         ("starts   ", &m.install.start),
@@ -287,7 +315,7 @@ fn show(p: &Plan) {
     ];
     for (what, c) in lines {
         if let Some(c) = c {
-            println!("  {what}  {c}");
+            line!("  {what}  {c}");
         }
     }
     for (what, list) in [
@@ -296,11 +324,11 @@ fn show(p: &Plan) {
         ("needs    ", &m.depends),
     ] {
         if !list.is_empty() {
-            println!("  {what}  {}", list.join(", "));
+            line!("  {what}  {}", list.join(", "));
         }
     }
     for c in &p.config {
-        println!("  settings   {}", c.display());
+        line!("  settings   {}", c.display());
     }
 }
 
@@ -311,8 +339,7 @@ fn agreed(yes: bool, question: &str) -> Result<bool> {
     if !std::io::stdin().is_terminal() {
         bail!("nobody is there to ask. Say --yes to go ahead without asking.");
     }
-    print!("{question} [y/N] ");
-    std::io::stdout().flush()?;
+    out::write_question(&format!("{question} [y/N]"))?;
     let mut answer = String::new();
     std::io::stdin().read_line(&mut answer)?;
     Ok(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"))
@@ -347,26 +374,24 @@ fn init(name: Option<String>) -> Result<()> {
     let text = manifest::starter(&name);
     Manifest::parse(&text).with_context(|| format!("`{name}` cannot be the name of a package"))?;
     std::fs::write(&file, text)?;
-    println!("Wrote {}. Fill it in, then: wpm check", manifest::FILE);
-    println!("To be found by `wpm search`, give the repository the topic {TOPIC}.");
+    line!("Wrote {}. Fill it in, then: wpm check", manifest::FILE);
+    line!("To be found by `wpm search`, give the repository the topic {TOPIC}.");
     Ok(())
 }
 
 fn check(file: Option<PathBuf>) -> Result<()> {
     let file = file.unwrap_or_else(|| manifest::FILE.into());
-    let text = std::fs::read_to_string(&file)
-        .with_context(|| format!("cannot read {}", file.display()))?;
-    let m = Manifest::parse(&text)?;
-    println!("{} is a package: {}", file.display(), m.name);
-    println!(
+    let m = Manifest::parse(&manifest_file(&file)?)?;
+    line!("{} is a package: {}", file.display(), m.name);
+    line!(
         "  file       {}   (for a release tagged v1.2.3: {})",
         m.install.asset,
         m.asset("v1.2.3")
     );
-    // On this computer; the variables may be set differently elsewhere.
-    match paths::expand(&m.install.path, &system_env).and_then(|p| paths::install_dir(&p)) {
-        Ok(p) => println!("  folder     {}", p.display()),
-        Err(e) => println!("  folder     {}   (here: {e:#})", m.install.path),
+    let folder = install::package_dir(&paths::home(&system_env)?, &m.name)?;
+    line!("  folder     {}   (on this computer)", folder.display());
+    if m.install.path.is_some() {
+        line!("  install.path is no longer used: wpm picks the folder. Only wpm 0.1.1 and older need it.");
     }
     for (what, c) in [
         ("runs     ", &m.install.run),
@@ -374,7 +399,25 @@ fn check(file: Option<PathBuf>) -> Result<()> {
         ("on remove", &m.remove.run),
     ] {
         if let Some(c) = c {
-            println!("  {what}  {c}");
+            line!("  {what}  {c}");
+        }
+    }
+    for f in &m.config.files {
+        let missing = std::cell::Cell::new(false);
+        let env = |name: &str| {
+            let value = system_env(name);
+            missing.set(missing.get() || value.is_none());
+            value
+        };
+        match paths::expand(f, &env) {
+            Ok(file) => {
+                paths::settings(&file).context("config.files")?;
+            }
+            // It can be set where the package is going to be installed.
+            Err(e) if missing.get() => {
+                line!("  config.files cannot be checked on this computer: {e:#}");
+            }
+            Err(e) => return Err(e.context("config.files")),
         }
     }
     Ok(())
