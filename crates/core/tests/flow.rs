@@ -1348,9 +1348,11 @@ fn the_folder_of_a_package_is_a_full_path_when_wpms_own_is_not() {
     };
     let path = plan("some/where").unwrap();
     assert!(path.is_absolute() && path.ends_with("some/where/apps/tool"));
-    // What could not be removed again is not installed.
-    let e = format!("{:#}", plan(r"\\server\share\wpm").unwrap_err());
-    assert!(e.contains("WPM_HOME"), "{e}");
+    // What could not be removed again is not installed. Elsewhere this is the name of a folder like any other.
+    if cfg!(windows) {
+        let e = format!("{:#}", plan(r"\\server\share\wpm").unwrap_err());
+        assert!(e.contains("WPM_HOME"), "{e}");
+    }
 }
 
 /// Publishes a version of `ada/old` that asks for this folder. It holds `tool`, and has a command and a setting.
